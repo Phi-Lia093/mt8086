@@ -45,6 +45,8 @@ syscall_isr:
     je .get_tick
     cmp ah, SYS_GOTO_XY
     je .goto_xy
+    cmp ah, SYS_GETC
+    je .getc
     jmp .done
 
 .goto_xy:
@@ -56,6 +58,27 @@ syscall_isr:
     xor ah, ah
     mov [vga_col], ax
     call vga_sync_cursor
+    jmp .done
+
+.getc:
+    ; Blocking read: AX = next buffered char, or 0xFFFF if none.
+    ; Tasks block (TCB_STATE_KBD) and are woken by kbd_isr; the
+    ; kernel context gets a non-blocking 0xFFFF.
+    call kbd_getc
+    cmp ax, 0xFFFF
+    jne .getc_done
+    cmp word [cur_task], 0xFFFF
+    je .getc_done
+    mov word [bp-16], 0xFFFF   ; task resumes with 0xFFFF, loops on getc
+    mov bx, [cur_task]
+    call tcb_ptr
+    mov byte [si+TCB_STATE], TCB_STATE_KBD
+    mov bx, bp
+    call sched_save_frame
+    call sched_switch          ; woken task resumes after its int 0x30
+    ; never returns here for tasks; kernel path exits above
+.getc_done:
+    mov [bp-16], ax            ; return value in AX
     jmp .done
 
 .get_tick:

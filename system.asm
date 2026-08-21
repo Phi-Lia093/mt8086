@@ -19,6 +19,7 @@ entry:
 %include "vga.asm"
 %include "syscall.asm"
 %include "sched.asm"
+%include "kbd.asm"
 %include "disk.asm"
 %include "floppy.asm"
 %include "fat16.asm"
@@ -37,9 +38,10 @@ kernel_start:
     call ivt_install_all
     call pit_init
     call vga_init
+    call kbd_init
 
-    ; unmask IRQ0 (PIT) only; everything else stays masked
-    mov al, 0xFE
+    ; unmask IRQ0 (PIT) and IRQ1 (keyboard); everything else stays masked
+    mov al, 0xFC
     out PIC1_DATA, al
     mov al, 0xFF
     out PIC2_DATA, al
@@ -163,6 +165,32 @@ kernel_start:
     call vga_puts
 .spawn2_done:
 
+    ; TASK3.COM - keyboard echo (rows 19/20)
+    mov al, 19
+    call vga_clear_row
+    mov al, 20
+    call vga_clear_row
+
+    mov si, name_task3
+    call task_load_com
+    jc .no_task3
+    mov ax, bx
+    call task_spawn
+    jc .no_task3
+    push ax
+    mov ax, 18                  ; PID banner for TASK3 at row 18
+    mov [vga_row], ax
+    mov word [vga_col], 0
+    mov si, msg_task3_ok
+    call vga_puts
+    pop ax
+    call vga_putdec16
+    jmp .spawn3_done
+.no_task3:
+    mov si, msg_no_task3
+    call vga_puts
+.spawn3_done:
+
     sti
 
 main_loop:
@@ -222,7 +250,7 @@ ivt_install_all:
     mov cx, KERNEL_SEG
     call ivt_set
     mov al, INT_KBD
-    mov dx, dummy_isr
+    mov dx, kbd_isr
     mov cx, KERNEL_SEG
     call ivt_set
     mov al, INT_SYSCALL
@@ -354,11 +382,14 @@ msg_fdc_fail db 'FDC: A: read failed', 0
 name_hello   db 'HELLO.TXT', 0
 name_task1   db 'TASK1.COM', 0
 name_task2   db 'TASK2.COM', 0
+name_task3   db 'TASK3.COM', 0
 
 msg_task1_ok db 'TASK1.COM -> PID ', 0
 msg_task2_ok db 'TASK2.COM -> PID ', 0
+msg_task3_ok db 'TASK3.COM -> PID ', 0
 msg_no_task1 db 'TASK1.COM load failed', 13, 10, 0
 msg_no_task2 db 'TASK2.COM load failed', 13, 10, 0
+msg_no_task3 db 'TASK3.COM load failed', 13, 10, 0
 
 demo_file_buf times 4096 db 0
 floppy_buf   times 512 db 0

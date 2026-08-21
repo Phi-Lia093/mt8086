@@ -198,6 +198,53 @@ def com_task2():
     return bytes(code)
 
 
+def com_task3():
+    """TASK3.COM: keyboard echo demo. Prompts at row 19, echoes typed
+    printable chars at row 20 (col in DL, char in BL). Uses the BLOCKING
+    SYS_GETC: with no key pending the task blocks (woken by kbd_isr),
+    so it burns no CPU while idle. ESC exits."""
+    code = bytearray()
+
+    def emit(b):
+        code.extend(b)
+
+    def rel8(at, target):
+        d = target - (at + 2)
+        assert -128 <= d <= 127, (hex(at), hex(target), d)
+        code[at - 0x100 + 1] = d & 0xFF
+
+    emit(b"\xB4\x07\xB0\x13\xB1\x00\xCD\x30")   # goto_xy(19, 0)
+    emit(b"\xB4\x02\xBE\x00\x00\xCD\x30")       # puts prompt (offset patched)
+    emit(b"\xB2\x00")                           # mov dl, 0   echo column
+    main = 0x100 + len(code)                    # getc:
+    emit(b"\xB4\x08\xCD\x30")                   # mov ah,8 / int 0x30 (SYS_GETC)
+    emit(b"\x3D\xFF\xFF")                       # cmp ax, 0xFFFF
+    j1 = 0x100 + len(code); emit(b"\x74\x00")   # je getc     (blocked/empty)
+    emit(b"\x8A\xD8")                           # mov bl, al  save char
+    emit(b"\x80\xFB\x1B")                       # cmp bl, 0x1B (ESC)
+    j2 = 0x100 + len(code); emit(b"\x74\x00")   # je exit
+    emit(b"\x80\xFB\x20")                       # cmp bl, ' '
+    j3 = 0x100 + len(code); emit(b"\x72\x00")   # jb getc     (ignore ctrl)
+    emit(b"\x80\xFB\x7E")                       # cmp bl, '~'
+    j4 = 0x100 + len(code); emit(b"\x77\x00")   # ja getc     (ignore high)
+    emit(b"\xB4\x07\xB0\x14\x8A\xCA\xCD\x30")   # goto_xy(20, dl)
+    emit(b"\xB4\x03\x8A\xC3\xCD\x30")           # putc(bl)
+    emit(b"\xFE\xC2")                           # inc dl
+    emit(b"\x80\xFA\x50")                       # cmp dl, 80
+    j5 = 0x100 + len(code); emit(b"\x75\x00")   # jne getc
+    emit(b"\xB2\x00")                           # mov dl, 0   wrap column
+    j6 = 0x100 + len(code); emit(b"\xEB\x00")   # jmp getc
+    exit_ = 0x100 + len(code)
+    emit(b"\xB4\x00\xCD\x30")                   # exit: SYS_EXIT
+    rel8(j1, main); rel8(j2, exit_)
+    rel8(j3, main); rel8(j4, main)
+    rel8(j5, main); rel8(j6, main)
+    prompt = 0x100 + len(code)
+    idx = code.index(b"\xBE\x00\x00")
+    struct.pack_into("<H", code, idx + 1, prompt)
+    return bytes(code) + b"KBD: type keys, ESC exits\r\n\x00"
+
+
 def fat16():
     total = 32768
     spc = 1
@@ -214,9 +261,11 @@ def fat16():
     hello = (b"Hello from mt8086 FAT16!\r\n" * 120)  # 3480 bytes, 7 clusters
     task = com_task1()
     task2 = com_task2()
+    task3 = com_task3()
     build_image("fat16.img", total, root_entries, fat_size, spc, 0xF8,
                 b"MT8086FAT16", False, 0x80,
-                {b"HELLO.TXT": hello, b"TASK1.COM": task, b"TASK2.COM": task2})
+                {b"HELLO.TXT": hello, b"TASK1.COM": task,
+                 b"TASK2.COM": task2, b"TASK3.COM": task3})
 
 
 def floppy():

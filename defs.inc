@@ -61,6 +61,14 @@ FAT_DEV_FDD  equ 4            ; floppy drive A:
 N_TASKS       equ 8           ; max task slots
 TASK_BASE_SEG equ 0x2000      ; slot k -> segment TASK_BASE_SEG + k*0x1000
 
+; TCB states
+TCB_STATE_KBD equ 4           ; blocked waiting for a keyboard key
+
+; ---- keyboard (8042 / PS/2) ----
+KBD_DATA     equ 0x60
+KBD_STATUS   equ 0x64
+KBD_BUF_LEN  equ 64           ; ring buffer size
+
 ; ---- syscall numbers (AH) ----
 SYS_EXIT       equ 0
 SYS_WRITE      equ 1             ; DS:SI = string, CX = length
@@ -70,3 +78,4 @@ SYS_SLEEP      equ 4             ; CX = ticks (busy-wait for now)
 SYS_YIELD      equ 5             ; no-op until scheduler exists
 SYS_GET_TICK   equ 6             ; returns AX = tick counter
 SYS_GOTO_XY    equ 7             ; AL = row, CL = col (VGA cursor)
+SYS_GETC       equ 8             ; returns AX = char or 0xFFFF if none
