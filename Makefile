@@ -16,6 +16,9 @@ SECTOR_SIZE = 512
 DISK_SIZE_MB = 16
 DISK_SIZE = $(shell echo $$(($(DISK_SIZE_MB) * 1024 * 1024)))
 
+# shared defines + driver modules included by system.asm
+KERNEL_SRCS = defs.inc pic.asm pit.asm vga.asm syscall.asm
+
 .PHONY: all
 all: $(DISK_IMG)
 
@@ -24,10 +27,10 @@ $(DISK_IMG): $(BOOT_OBJ) $(SYSTEM_OBJ)
 	$(DD) if=$(BOOT_OBJ) of=$(DISK_IMG) bs=$(SECTOR_SIZE) count=1 conv=notrunc
 	$(DD) if=$(SYSTEM_OBJ) of=$(DISK_IMG) bs=$(SECTOR_SIZE) seek=1 conv=notrunc
 
-$(BOOT_OBJ): $(BOOT_SECT)
+$(BOOT_OBJ): $(BOOT_SECT) defs.inc
 	$(NASM) $(NASMFLAGS) $< -o $@
 
-$(SYSTEM_OBJ): $(SYSTEM)
+$(SYSTEM_OBJ): $(SYSTEM) $(KERNEL_SRCS)
 	$(NASM) $(NASMFLAGS) $< -o $@
 
 .PHONY: run

@@ -1,5 +1,10 @@
+; mt8086 boot sector
+; Loads the kernel image from sector 2.. into 0x1000:0x0000.
+; The kernel image's first word holds its sector count.
 org 0x7C00
 bits 16
+
+%include "defs.inc"
 
 start:
     xor ax, ax
@@ -14,10 +19,11 @@ start:
     mov si, msg_loading
     call print_string
 
-    mov ax, 0x9000
+    mov ax, KERNEL_SEG
     mov es, ax
     xor bx, bx
 
+    ; read sector count (first word of the system image)
     mov ah, 0x02
     mov al, 0x01
     mov ch, 0x00
@@ -31,24 +37,22 @@ start:
     mov [sector_count], ax
     cmp ax, 0
     jle invalid_count
+    cmp ax, MAX_SECTORS
+    jg too_big
+
     mov si, msg_sectors
     call print_string
     mov ax, [sector_count]
     call print_hex
-    mov ax, [sector_count]
-    cmp ax, 128
-    jle .no_truncate
-    mov word [sector_count], 128
-    mov si, msg_truncated
+    mov si, msg_success
     call print_string
-.no_truncate:
-    mov ax, 0x9000
+
+    ; load the whole kernel image
+    mov ax, KERNEL_SEG
     mov es, ax
     xor bx, bx
-
     mov ah, 0x02
     mov al, [sector_count]
-
     mov ch, 0x00
     mov cl, 0x02
     mov dh, 0x00
@@ -59,9 +63,8 @@ start:
     mov ax, [sector_count]
     mov [es:bx], ax
 
-    mov si, msg_success
-    call print_string
-    mov ax, 0x9000
+    ; far jump to kernel entry (offset 2, past the count word)
+    mov ax, KERNEL_SEG
     push ax
     mov ax, 0x0002
     push ax
@@ -74,6 +77,11 @@ read_error:
 
 invalid_count:
     mov si, msg_invalid_count
+    call print_string
+    jmp $
+
+too_big:
+    mov si, msg_too_big
     call print_string
     jmp $
 
@@ -100,8 +108,11 @@ print_hex:
     mov cx, 4
     mov bx, ax
 .hex_loop:
+    rol bx, 1
+    rol bx, 1
+    rol bx, 1
+    rol bx, 1
     mov ax, bx
-    shr ax, 12
     and ax, 0x000F
     cmp al, 10
     jl .hex_digit
@@ -112,7 +123,6 @@ print_hex:
 .hex_char:
     mov ah, 0x0E
     int 0x10
-    shl bx, 4
     loop .hex_loop
     pop dx
     pop cx
@@ -123,10 +133,11 @@ print_hex:
 sector_count dw 0
 msg_loading db 'Loading system...', 13, 10, 0
 msg_sectors db 'Sector count: ', 0
-msg_truncated db ' (truncated to 128)', 13, 10, 0
-msg_success db 'Loaded successfully!', 13, 10, 'Jumping to 0x90002...', 13, 10, 0
+msg_success db ' - jumping to 0x1000:0x0002', 13, 10, 0
+msg_too_big db 'ERROR: kernel exceeds 240 sectors!', 13, 10, 0
 msg_read_error db 'ERROR: Read error!', 13, 10, 0
 msg_invalid_count db 'ERROR: Invalid sector count!', 13, 10, 0
 
 times 510 - ($ - $$) db 0
 dw 0xAA55
+
