@@ -18,6 +18,7 @@ entry:
 %include "pit.asm"
 %include "vga.asm"
 %include "syscall.asm"
+%include "sched.asm"
 %include "disk.asm"
 %include "floppy.asm"
 %include "fat16.asm"
@@ -69,7 +70,7 @@ kernel_start:
     call fat_print_info
     call fat_list_root
 
-    ; read HELLO.TXT and print it
+    ; read HELLO.TXT and print a short excerpt (full 7-cluster chain is read)
     mov si, name_hello
     call fat_pack_name
     mov si, fat_name_buf
@@ -79,6 +80,9 @@ kernel_start:
     mov si, msg_hello_head
     call vga_puts
     mov si, demo_file_buf
+    mov cx, 78                 ; first 3 lines of the dump
+    call vga_write_cx
+    mov si, msg_hello_more
     call vga_puts
     jmp .fdc_test
 .no_file:
@@ -110,16 +114,34 @@ kernel_start:
     mov si, msg_crlf
     call vga_puts
 
+    ; --- load a user task from the FAT volume and spawn it ---
+    mov si, name_task1
+    call task_load_com
+    jc .no_task
+    mov ax, bx
+    call task_spawn
+    jc .no_task
+    mov si, msg_task_ok
+    call vga_puts
+    call vga_putdec16          ; print the PID
+    mov si, msg_crlf
+    call vga_puts
+    jmp .spawn_done
+.no_task:
+    mov si, msg_no_task
+    call vga_puts
+.spawn_done:
+
     sti
 
 main_loop:
-    ; dogfood the syscall gate: sleep 20 ticks, then read the counter
+    ; pace the idle loop, then show the tick, then yield to tasks
     mov ah, SYS_SLEEP
     mov cx, 20
     int 0x30
+
     mov ah, SYS_GET_TICK
     int 0x30
-
     push ax
     mov ax, VGA_ROWS - 1
     mov [vga_row], ax
@@ -128,6 +150,9 @@ main_loop:
     call vga_puts
     pop ax
     call vga_puthex16
+
+    mov ah, SYS_YIELD
+    int 0x30
     jmp main_loop
 
 ; ------------------------------------------------------------
@@ -290,11 +315,16 @@ msg_clust    db ' clusters', 13, 10, 0
 msg_no_fs    db 'No FAT volume found', 13, 10, 0
 msg_no_file  db 'HELLO.TXT not found', 13, 10, 0
 msg_hello_head db '--- HELLO.TXT ---', 13, 10, 0
+msg_hello_more db '... (3480 bytes, 7 clusters)', 13, 10, 0
 msg_fdc_ok   db 'FDC: A: LBA0 read ok', 0
 msg_fdc_bpb  db ' (BPB 55AA)', 0
 msg_fdc_fail db 'FDC: A: read failed', 0
 
 name_hello   db 'HELLO.TXT', 0
+name_task1   db 'TASK1.COM', 0
+
+msg_task_ok  db 'TASK1.COM -> PID ', 0
+msg_no_task  db 'TASK1.COM load failed', 13, 10, 0
 
 demo_file_buf times 4096 db 0
 floppy_buf   times 512 db 0

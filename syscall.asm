@@ -43,6 +43,19 @@ syscall_isr:
     je .yield
     cmp ah, SYS_GET_TICK
     je .get_tick
+    cmp ah, SYS_GOTO_XY
+    je .goto_xy
+    jmp .done
+
+.goto_xy:
+    ; AL = row, CL = col
+    mov ax, [bp-16]
+    xor ah, ah
+    mov [vga_row], ax
+    mov ax, [bp-12]
+    xor ah, ah
+    mov [vga_col], ax
+    call vga_sync_cursor
     jmp .done
 
 .get_tick:
@@ -70,26 +83,23 @@ syscall_isr:
     jmp .done
 
 .sleep:
-    ; CX = ticks to wait. Busy-wait until tick_count passes target.
+    ; CX = ticks. Tasks block until then; kernel busy-waits.
     mov cx, [bp-12]
-    mov ax, [tick_count]
-    add ax, cx
-    mov bx, ax                ; target tick
-    sti                       ; let IRQ0 advance the counter
-.wait:
-    mov ax, [tick_count]
-    cmp ax, bx
-    jb .wait
-    cli
+    mov bx, bp
+    call sched_sleep
     jmp .done
 
 .yield:
-    ; no scheduler yet in milestone 1
+    ; cooperative yield to the next ready task
+    mov bx, bp
+    call sched_yield
     jmp .done
 
 .exit:
-    ; no scheduler yet; a task that exits hangs here
-.exit_loop:
+    ; terminate the current task
+    mov bx, bp
+    call sched_exit
+.exit_loop:                   ; kernel-only fallback
     sti
     hlt
     jmp .exit_loop

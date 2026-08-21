@@ -116,6 +116,47 @@ def build_image(fname, total, root_entries, fat_size, spc, media, label, fat12,
           f"{'FAT12' if fat12 else 'FAT16'}")
 
 
+def com_task1():
+    """TASK1.COM: entry at 0x100 (PSP convention). Moves to row 12,
+    prints a message, then prints 8 '#' on row 13, col = 8-bl, with a
+    20-tick (200ms) blocking sleep between each, then exits. Counter is
+    BX (byte-alias BL), never CX/DX, and the task repositions with
+    SYS_GOTO_XY before every char."""
+    code = bytearray()
+    code += b"\xB4\x07"              # mov ah, 7        SYS_GOTO_XY
+    code += b"\xB0\x0C"              # mov al, 12       row
+    code += b"\xB1\x00"              # mov cl, 0        col
+    code += b"\xCD\x30"              # int 0x30
+    code += b"\xB4\x02"              # mov ah, 2        SYS_PUTS
+    code += b"\xBE\x00\x00"          # mov si, msg      (patched)
+    code += b"\xCD\x30"              # int 0x30
+    code += b"\xBB\x08\x00"          # mov bx, 8        iteration counter
+    loop_start = 0x100 + len(code)
+    code += b"\xB4\x07"              # mov ah, 7        SYS_GOTO_XY
+    code += b"\xB0\x0D"              # mov al, 13       row
+    code += b"\xB1\x08"              # mov cl, 8
+    code += b"\x28\xD9"              # sub cl, bl       col = 8 - bl (28=dest r/m, D9=cl,bl)
+    code += b"\xCD\x30"              # int 0x30
+    code += b"\xB4\x03"              # mov ah, 3        SYS_PRINT_CHAR
+    code += b"\xB0\x23"              # mov al, '#'
+    code += b"\xCD\x30"              # int 0x30
+    code += b"\xB4\x04"              # mov ah, 4        SYS_SLEEP
+    code += b"\xB9\x14\x00"          # mov cx, 20       ticks
+    code += b"\xCD\x30"              # int 0x30
+    code += b"\x4B"                  # dec bx
+    jnz_off = 0x100 + len(code)
+    disp = loop_start - (jnz_off + 2)
+    assert -128 <= disp <= 127, disp
+    code += bytes([0x75, disp & 0xFF])   # jnz loop
+    code += b"\xB4\x00"              # mov ah, 0        SYS_EXIT
+    code += b"\xCD\x30"              # int 0x30
+    msg = b"TASK1.COM from FAT16 OK\r\n\x00"
+    off = 0x100 + len(code)          # msg offset in segment
+    idx = code.index(b"\xBE\x00\x00")    # mov si, imm16
+    struct.pack_into("<H", code, idx + 1, off)
+    return bytes(code) + msg
+
+
 def fat16():
     total = 32768
     spc = 1
@@ -130,9 +171,7 @@ def fat16():
             break
         fat_size += 1
     hello = (b"Hello from mt8086 FAT16!\r\n" * 120)  # 3480 bytes, 7 clusters
-    task = (b"\xB4\x02\xBE\x0A\x00\xCD\x30"     # mov ah,2; mov si,10; int 0x30
-            b"\xB4\x00\xCD\x30"                 # mov ah,0; int 0x30
-            b"TASK1.COM from FAT16 OK\r\n\x00")
+    task = com_task1()
     build_image("fat16.img", total, root_entries, fat_size, spc, 0xF8,
                 b"MT8086FAT16", False, 0x80,
                 {b"HELLO.TXT": hello, b"TASK1.COM": task})

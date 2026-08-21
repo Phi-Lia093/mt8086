@@ -26,15 +26,36 @@ pit_init:
     pop ax
     ret
 
-; pit_isr: IRQ0 handler - bump tick counter, send EOI
+; pit_isr: IRQ0 handler - bump tick, wake sleeping tasks, EOI.
+; (Preemptive switching is added in milestone 2b.)
 pit_isr:
     push ax
+    push bx
+    push cx
+    push si
     push ds
     mov ax, KERNEL_SEG
     mov ds, ax
     inc word [tick_count]
+    ; wake tasks whose sleep deadline has passed
+    mov cx, N_TASKS
+    xor bx, bx
+.wake_loop:
+    call tcb_ptr
+    cmp byte [si+TCB_STATE], 2
+    jne .wake_next
+    mov ax, [tick_count]
+    cmp [si+TCB_WAKE], ax
+    ja .wake_next
+    mov byte [si+TCB_STATE], 1
+.wake_next:
+    inc bx
+    loop .wake_loop
     mov al, PIC_EOI
     out PIC1_CMD, al
     pop ds
+    pop si
+    pop cx
+    pop bx
     pop ax
     iret

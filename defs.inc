@@ -57,6 +57,10 @@ FAT_DEV_ATA2 equ 2            ; secondary master
 FAT_DEV_ATA3 equ 3            ; secondary slave
 FAT_DEV_FDD  equ 4            ; floppy drive A:
 
+; ---- multitasking ----
+N_TASKS       equ 8           ; max task slots
+TASK_BASE_SEG equ 0x2000      ; slot k -> segment TASK_BASE_SEG + k*0x1000
+
 ; ---- syscall numbers (AH) ----
 SYS_EXIT       equ 0
 SYS_WRITE      equ 1             ; DS:SI = string, CX = length
@@ -65,3 +69,4 @@ SYS_PRINT_CHAR equ 3             ; AL = char
 SYS_SLEEP      equ 4             ; CX = ticks (busy-wait for now)
 SYS_YIELD      equ 5             ; no-op until scheduler exists
 SYS_GET_TICK   equ 6             ; returns AX = tick counter
+SYS_GOTO_XY    equ 7             ; AL = row, CL = col (VGA cursor)
