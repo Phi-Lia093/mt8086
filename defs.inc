@@ -3,8 +3,15 @@
 ; ============================================================
 
 ; ---- kernel load / boot protocol ----
-KERNEL_SEG   equ 0x1000          ; kernel image is loaded here (0x10000)
-MAX_SECTORS  equ 240             ; bootloader load cap (sectors)
+KERNEL_SEG   equ 0x0100          ; kernel image loaded here (physical 0x1000)
+MAX_SECTORS  equ 54              ; bootloader load cap (27KB: 0x1000..0x7C00)
+
+; ---- physical memory manager (4KB pages over 0x00000..0x9FFFF) ----
+PAGE_SIZE        equ 0x1000
+PMM_NPAGES       equ 160         ; 0x00000..0x9FFFF / 4KB
+PMM_KERNEL_PAGES equ 0x10        ; pages 0x0..0xF reserved (kernel + low bufs)
+PMM_USER_START   equ 0x10        ; first user page (physical 0x10000)
+PMM_USER_END     equ 0xA0        ; one past last user page (0x9F000+0x1000)
 
 ; ---- PIC 8259 ----
 PIC1_CMD     equ 0x20
@@ -48,7 +55,7 @@ DMA_CNT2     equ 0x05
 DMA_MODE     equ 0x0B
 DMA_CFF      equ 0x0C
 DMA_MASK     equ 0x0A
-DMA_BUF_SEG  equ 0x7000        ; DMA-safe buffer at physical 0x70000
+DMA_BUF_SEG  equ 0x0A00        ; DMA-safe buffer at physical 0xA000 (page 0xA)
 
 ; ---- FAT ----
 FAT_DEV_ATA0 equ 0            ; primary master

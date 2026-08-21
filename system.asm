@@ -14,6 +14,7 @@ entry:
     jmp kernel_start
 
 %include "defs.inc"
+%include "pmm.asm"
 %include "pic.asm"
 %include "pit.asm"
 %include "vga.asm"
@@ -34,6 +35,7 @@ kernel_start:
     mov sp, stack_top
 
     call bda_snapshot
+    call pmm_init
     call pic_init
     call ivt_install_all
     call pit_init
@@ -59,6 +61,65 @@ kernel_start:
     call vga_puthex16
     mov si, msg_crlf
     call vga_puts
+
+    ; --- pmm self-test (M4a) ---
+    mov si, msg_pmm_free
+    call vga_puts
+    mov ax, PMM_USER_END
+    sub ax, PMM_USER_START
+    call vga_putdec16
+    mov si, msg_crlf
+    call vga_puts
+
+    ; alloc 1 page -> seg 0x1000 (0x10000)
+    mov ax, 1
+    call pmm_alloc_pages
+    jc .pmm_fail
+    mov [pmm_tmp], ax
+    mov si, msg_pmm_a1
+    call vga_puts
+    mov ax, [pmm_tmp]
+    call vga_puthex16
+    mov si, msg_crlf
+    call vga_puts
+    mov ax, [pmm_tmp]
+    mov cx, 1
+    call pmm_free_pages
+
+    ; 16 pages fill the 0x10000-0x1FFFF window; the next 1-page
+    ; allocation must skip to the next window (0x20000).
+    mov ax, 16
+    call pmm_alloc_pages
+    jc .pmm_fail
+    mov [pmm_tmp], ax
+    mov si, msg_pmm_a16
+    call vga_puts
+    mov ax, [pmm_tmp]
+    call vga_puthex16
+    mov si, msg_crlf
+    call vga_puts
+
+    mov ax, 1
+    call pmm_alloc_pages
+    jc .pmm_fail
+    push ax
+    mov si, msg_pmm_a1b
+    call vga_puts
+    pop ax
+    call vga_puthex16
+    mov si, msg_crlf
+    call vga_puts
+    mov cx, 1
+    call pmm_free_pages
+
+    mov ax, [pmm_tmp]
+    mov cx, 16
+    call pmm_free_pages
+    jmp .pmm_done
+.pmm_fail:
+    mov si, msg_pmm_fail
+    call vga_puts
+.pmm_done:
 
     ; --- disk / floppy / FAT16 bring-up ---
     ; NOTE: FDC init is deliberately deferred until AFTER all ATA/FAT
@@ -355,8 +416,14 @@ bda_memsz    dw 0
 vga_row      dw 0
 vga_col      dw 0
 vga_attr     db 0x07
+pmm_tmp      dw 0
 
-msg_banner   db 'mt8086 M2 raw kernel', 13, 10, 0
+msg_banner   db 'mt8086 M4 raw kernel', 13, 10, 0
+msg_pmm_free db 'pmm: pages free = ', 0
+msg_pmm_a1   db '  alloc 1 -> ', 0
+msg_pmm_a16  db '  alloc 16 -> ', 0
+msg_pmm_a1b  db '  alloc 1 after 16 -> ', 0
+msg_pmm_fail db '  pmm test FAILED', 13, 10, 0
 msg_mem      db 'BDA mem: ', 0
 msg_equip    db 'K  equip: ', 0
 msg_tick     db 'Tick: ', 0
@@ -402,4 +469,7 @@ stack_top:
 system_size equ ($-$$)/512 + 1
 %if system_size > MAX_SECTORS
   %error "Kernel exceeds MAX_SECTORS - too big to load"
+%endif
+%if ($-$$) > (0x7C00 - (KERNEL_SEG * 16))
+  %error "Kernel image collides with boot sector at 0x7C00"
 %endif

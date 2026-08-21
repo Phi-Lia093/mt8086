@@ -1,6 +1,6 @@
 ; ============================================================
 ; Raw floppy driver: FDC 82077AA at 0x3F2-0x3F7 + 8237 DMA
-; channel 2. Single-sector reads via DMA_BUF_SEG (0x70000).
+; channel 2. Single-sector reads via DMA_BUF_SEG (0xA000).
 ; Geometry: 1.44MB, 80 cyl, 2 heads, 18 spt (FAT12).
 ; ============================================================
 
@@ -184,15 +184,15 @@ dma_setup_read:
     out DMA_CFF, al         ; clear byte pointer flip-flop
     mov al, 0x46            ; ch2 read, single, increment, no autoinit
     out DMA_MODE, al
-    mov al, 0x00            ; address = 0x70000 -> 0x0000
+    mov al, 0x00            ; address low = 0x00 (base 0xA000)
     out DMA_ADDR2, al
-    mov al, 0x00
+    mov al, 0xA0            ; address high = 0xA0 (base 0xA000)
     out DMA_ADDR2, al
     mov al, 0xFF            ; count = 511 (bytes - 1)
     out DMA_CNT2, al
     mov al, 0x01
     out DMA_CNT2, al
-    mov al, 0x07            ; page register 0x81
+    mov al, 0x00            ; page register 0x00 (physical 0xA0000..0xAFFFF)
     out DMA_PAGE2, al
     mov al, 0x02            ; unmask ch2
     out DMA_MASK, al

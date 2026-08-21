@@ -1,5 +1,5 @@
 ; mt8086 boot sector
-; Loads the kernel image from sector 2.. into 0x1000:0x0000.
+; Loads the kernel image from sector 2.. into 0x0100:0x0000 (physical 0x1000).
 ; The kernel image's first word holds its sector count.
 org 0x7C00
 bits 16
@@ -133,8 +133,8 @@ print_hex:
 sector_count dw 0
 msg_loading db 'Loading system...', 13, 10, 0
 msg_sectors db 'Sector count: ', 0
-msg_success db ' - jumping to 0x1000:0x0002', 13, 10, 0
-msg_too_big db 'ERROR: kernel exceeds 240 sectors!', 13, 10, 0
+msg_success db ' - jumping to 0x0100:0x0002', 13, 10, 0
+msg_too_big db 'ERROR: kernel exceeds load cap!', 13, 10, 0
 msg_read_error db 'ERROR: Read error!', 13, 10, 0
 msg_invalid_count db 'ERROR: Invalid sector count!', 13, 10, 0
 
