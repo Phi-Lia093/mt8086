@@ -40,6 +40,39 @@ vga_clear:
     pop ax
     ret
 
+; vga_clear_row: fill the row in al with spaces (attr from vga_attr)
+vga_clear_row:
+    push ax
+    push bx
+    push cx
+    push di
+    push es
+    push ds
+    mov bx, KERNEL_SEG
+    mov ds, bx
+    mov bx, VGA_SEG
+    mov es, bx
+    xor ah, ah
+    mov cl, VGA_COLS
+    mul cl                   ; ax = row * 80
+    shl ax, 1                ; ax = row * 160 (bytes per cell)
+    mov di, ax
+    mov ah, [vga_attr]
+    mov al, ' '
+    mov cx, VGA_COLS
+.loop:
+    mov [es:di], ax
+    inc di
+    inc di
+    loop .loop
+    pop ds
+    pop es
+    pop di
+    pop cx
+    pop bx
+    pop ax
+    ret
+
 ; vga_putc: print char in al at the cursor, advance cursor
 vga_putc:
     push ax

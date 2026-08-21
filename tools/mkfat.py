@@ -157,6 +157,47 @@ def com_task1():
     return bytes(code) + msg
 
 
+def com_task2():
+    """TASK2.COM: CPU-bound spinner (never yields) - proves PREEMPTION.
+    Holds the digit in DL (untouched by syscalls). Each loop iteration
+    spins 20000 cycles (no syscall - only IRQ0 can take the CPU away),
+    then prints the digit at row 15, col = digit-'0' (a left-to-right
+    sweep 0..9), so its progress is visible while TASK1 is scheduled in
+    between its preemption points. Every digit-wrap it sleeps 2 ticks
+    so the kernel idle loop can still update the tick row."""
+    code = bytearray()
+    code += b"\xB2\x30"              # mov dl, '0'        digit
+    # main:
+    code += b"\xBB\x20\x4E"          # mov bx, 20000      spin counter
+    # inner:
+    code += b"\x4B"                  # dec bx
+    code += b"\x75\xFD"              # jnz inner (rel -3)
+    code += b"\xB4\x07"              # mov ah, 7          SYS_GOTO_XY
+    code += b"\xB0\x0F"              # mov al, 15         row
+    code += b"\x8A\xCA"              # mov cl, dl
+    code += b"\x80\xE9\x30"          # sub cl, '0'        col = digit-'0'
+    code += b"\xCD\x30"              # int 0x30
+    code += b"\xB4\x03"              # mov ah, 3          SYS_PRINT_CHAR
+    code += b"\x8A\xC2"              # mov al, dl
+    code += b"\xCD\x30"              # int 0x30
+    code += b"\xFE\xC2"              # inc dl
+    code += b"\x80\xFA\x3A"          # cmp dl, '9'+1
+    main_off = 0x100 + 2
+    jnz_off = 0x100 + len(code) + 2
+    disp = main_off - jnz_off
+    assert -128 <= disp <= 127, disp
+    code += bytes([0x75, disp & 0xFF])   # jnz main
+    code += b"\xB2\x30"              # mov dl, '0'        reset digit
+    code += b"\xB4\x04"              # mov ah, 4          SYS_SLEEP
+    code += b"\xB9\x02\x00"          # mov cx, 2          ticks
+    code += b"\xCD\x30"              # int 0x30
+    jmp_off = 0x100 + len(code) + 2
+    disp = main_off - jmp_off
+    assert -128 <= disp <= 127, disp
+    code += bytes([0xEB, disp & 0xFF])   # jmp main
+    return bytes(code)
+
+
 def fat16():
     total = 32768
     spc = 1
@@ -172,9 +213,10 @@ def fat16():
         fat_size += 1
     hello = (b"Hello from mt8086 FAT16!\r\n" * 120)  # 3480 bytes, 7 clusters
     task = com_task1()
+    task2 = com_task2()
     build_image("fat16.img", total, root_entries, fat_size, spc, 0xF8,
                 b"MT8086FAT16", False, 0x80,
-                {b"HELLO.TXT": hello, b"TASK1.COM": task})
+                {b"HELLO.TXT": hello, b"TASK1.COM": task, b"TASK2.COM": task2})
 
 
 def floppy():

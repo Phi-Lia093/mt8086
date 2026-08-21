@@ -114,23 +114,54 @@ kernel_start:
     mov si, msg_crlf
     call vga_puts
 
-    ; --- load a user task from the FAT volume and spawn it ---
+    ; --- give the task rows a clean slate (tasks own rows 12, 13, 15) ---
+    mov al, 12
+    call vga_clear_row
+    mov al, 13
+    call vga_clear_row
+    mov al, 15
+    call vga_clear_row
+
+    ; --- load user tasks from the FAT volume and spawn them ---
     mov si, name_task1
     call task_load_com
-    jc .no_task
+    jc .no_task1
     mov ax, bx
     call task_spawn
-    jc .no_task
-    mov si, msg_task_ok
+    jc .no_task1
+    push ax                     ; save PID (ax holds the row number below)
+    mov ax, 16                  ; PID banner lives at row 16 (task rows are 12/13/15)
+    mov [vga_row], ax
+    mov word [vga_col], 0
+    mov si, msg_task1_ok
     call vga_puts
-    call vga_putdec16          ; print the PID
-    mov si, msg_crlf
+    pop ax
+    call vga_putdec16           ; print the PID
+    jmp .spawn1_done
+.no_task1:
+    mov si, msg_no_task1
     call vga_puts
-    jmp .spawn_done
-.no_task:
-    mov si, msg_no_task
+.spawn1_done:
+
+    mov si, name_task2
+    call task_load_com
+    jc .no_task2
+    mov ax, bx
+    call task_spawn
+    jc .no_task2
+    push ax                     ; save PID
+    mov ax, 17                  ; PID banner for TASK2 at row 17
+    mov [vga_row], ax
+    mov word [vga_col], 0
+    mov si, msg_task2_ok
     call vga_puts
-.spawn_done:
+    pop ax
+    call vga_putdec16           ; print the PID
+    jmp .spawn2_done
+.no_task2:
+    mov si, msg_no_task2
+    call vga_puts
+.spawn2_done:
 
     sti
 
@@ -322,9 +353,12 @@ msg_fdc_fail db 'FDC: A: read failed', 0
 
 name_hello   db 'HELLO.TXT', 0
 name_task1   db 'TASK1.COM', 0
+name_task2   db 'TASK2.COM', 0
 
-msg_task_ok  db 'TASK1.COM -> PID ', 0
-msg_no_task  db 'TASK1.COM load failed', 13, 10, 0
+msg_task1_ok db 'TASK1.COM -> PID ', 0
+msg_task2_ok db 'TASK2.COM -> PID ', 0
+msg_no_task1 db 'TASK1.COM load failed', 13, 10, 0
+msg_no_task2 db 'TASK2.COM load failed', 13, 10, 0
 
 demo_file_buf times 4096 db 0
 floppy_buf   times 512 db 0

@@ -26,18 +26,28 @@ pit_init:
     pop ax
     ret
 
-; pit_isr: IRQ0 handler - bump tick, wake sleeping tasks, EOI.
-; (Preemptive switching is added in milestone 2b.)
+; pit_isr: IRQ0 handler. Bumps the tick, wakes sleeping tasks, and
+; PREEMPTS: if the interrupt landed in a task context, save its frame
+; and switch to the next ready task (round-robin). The kernel context
+; (cur_task == 0xFFFF) is never preempted - it yields cooperatively.
+; Frame layout is the SAME canonical 9-register frame as syscall_isr
+; (ax at [bp-16] ... bp at [bp]), so sched_save_frame / sched_switch
+; work identically for both interrupt sources.
 pit_isr:
-    push ax
-    push bx
-    push cx
-    push si
+    push bp
+    mov bp, sp
     push ds
+    push es
+    push di
+    push si
+    push dx
+    push cx
+    push bx
+    push ax
     mov ax, KERNEL_SEG
     mov ds, ax
     inc word [tick_count]
-    ; wake tasks whose sleep deadline has passed
+    ; wake sleeping tasks whose deadline has passed
     mov cx, N_TASKS
     xor bx, bx
 .wake_loop:
@@ -51,11 +61,25 @@ pit_isr:
 .wake_next:
     inc bx
     loop .wake_loop
+    ; EOI must go out BEFORE a possible context switch: once we switch
+    ; away this ISR never returns to its own stack, so the acknowledge
+    ; has to happen now or the master PIC will withhold further IRQs.
     mov al, PIC_EOI
     out PIC1_CMD, al
-    pop ds
-    pop si
-    pop cx
-    pop bx
+    ; preempt only if we interrupted a task, never the kernel
+    cmp word [cur_task], 0xFFFF
+    je .restore
+    mov bx, bp
+    call sched_save_frame
+    call sched_switch        ; iret's into the next context, never returns
+.restore:
     pop ax
+    pop bx
+    pop cx
+    pop dx
+    pop si
+    pop di
+    pop es
+    pop ds
+    pop bp
     iret
