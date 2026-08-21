@@ -30,6 +30,33 @@ INT_PIT      equ 0x20            ; IRQ0 -> PIT tick
 INT_KBD      equ 0x21            ; IRQ1 -> keyboard (milestone 3)
 INT_SYSCALL  equ 0x30            ; software syscall gate
 
+; ---- ATA/IDE (raw PIO, LBA28) ----
+ATA_PRI      equ 0x1F0
+ATA_SEC      equ 0x170
+ATA_CMD_READ equ 0x20
+ATA_CMD_WRITE equ 0x30
+ATA_CMD_IDENT equ 0xEC
+
+; ---- floppy FDC 82077AA + 8237 DMA channel 2 ----
+FDC_DOR      equ 0x3F2
+FDC_MSR      equ 0x3F4
+FDC_DATA     equ 0x3F5
+FDC_DIR      equ 0x3F7
+DMA_PAGE2    equ 0x81
+DMA_ADDR2    equ 0x04
+DMA_CNT2     equ 0x05
+DMA_MODE     equ 0x0B
+DMA_CFF      equ 0x0C
+DMA_MASK     equ 0x0A
+DMA_BUF_SEG  equ 0x7000        ; DMA-safe buffer at physical 0x70000
+
+; ---- FAT ----
+FAT_DEV_ATA0 equ 0            ; primary master
+FAT_DEV_ATA1 equ 1            ; primary slave
+FAT_DEV_ATA2 equ 2            ; secondary master
+FAT_DEV_ATA3 equ 3            ; secondary slave
+FAT_DEV_FDD  equ 4            ; floppy drive A:
+
 ; ---- syscall numbers (AH) ----
 SYS_EXIT       equ 0
 SYS_WRITE      equ 1             ; DS:SI = string, CX = length

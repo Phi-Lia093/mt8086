@@ -18,6 +18,9 @@ entry:
 %include "pit.asm"
 %include "vga.asm"
 %include "syscall.asm"
+%include "disk.asm"
+%include "floppy.asm"
+%include "fat16.asm"
 
 ; ============================================================
 kernel_start:
@@ -54,10 +57,63 @@ kernel_start:
     mov si, msg_crlf
     call vga_puts
 
+    ; --- disk / floppy / FAT16 bring-up ---
+    ; NOTE: FDC init is deliberately deferred until AFTER all ATA/FAT
+    ; work. In QEMU's isapc a DOR reset of the FDC makes the next ATA
+    ; READ return ABRT (QEMU quirk); real hardware is order-independent.
+    call ata_init
+    call ata_print
+
+    call fat_mount_first
+    jc .no_fs
+    call fat_print_info
+    call fat_list_root
+
+    ; read HELLO.TXT and print it
+    mov si, name_hello
+    call fat_pack_name
+    mov si, fat_name_buf
+    mov di, demo_file_buf
+    call fat_read_file
+    jc .no_file
+    mov si, msg_hello_head
+    call vga_puts
+    mov si, demo_file_buf
+    call vga_puts
+    jmp .fdc_test
+.no_file:
+    mov si, msg_no_file
+    call vga_puts
+    jmp .fdc_test
+.no_fs:
+    mov si, msg_no_fs
+    call vga_puts
+.fdc_test:
+    call fdc_ensure
+    ; raw FDC read test of floppy LBA 0
+    xor ax, ax
+    mov di, floppy_buf
+    call fdc_read_lba
+    jc .fdc_fail
+    mov si, msg_fdc_ok
+    call vga_puts
+    ; validate BPB signature of the floppy
+    cmp word [floppy_buf+510], 0xAA55
+    jne .fdc_fail
+    mov si, msg_fdc_bpb
+    call vga_puts
+    jmp .fdc_done
+.fdc_fail:
+    mov si, msg_fdc_fail
+    call vga_puts
+.fdc_done:
+    mov si, msg_crlf
+    call vga_puts
+
     sti
 
 main_loop:
-    ; dogfood the syscall gate: sleep 5 ticks, then read the counter
+    ; dogfood the syscall gate: sleep 20 ticks, then read the counter
     mov ah, SYS_SLEEP
     mov cx, 20
     int 0x30
@@ -65,7 +121,7 @@ main_loop:
     int 0x30
 
     push ax
-    mov ax, 1
+    mov ax, VGA_ROWS - 1
     mov [vga_row], ax
     mov word [vga_col], 0
     mov si, msg_tick
@@ -148,6 +204,66 @@ dummy_isr:
     pop ax
     iret
 
+; ------------------------------------------------------------
+; ata_print: "ATA: P.M S.M ..." from ata_drive_mask bits
+ata_print:
+    push ax
+    push si
+    mov si, msg_ata
+    call vga_puts
+    test byte [ata_drive_mask], 1
+    jz .ps
+    mov si, msg_pm
+    call vga_puts
+.ps:
+    test byte [ata_drive_mask], 2
+    jz .sm
+    mov si, msg_ps
+    call vga_puts
+.sm:
+    test byte [ata_drive_mask], 4
+    jz .ss
+    mov si, msg_sm
+    call vga_puts
+.ss:
+    test byte [ata_drive_mask], 8
+    jz .done
+    mov si, msg_ss
+    call vga_puts
+.done:
+    pop si
+    pop ax
+    ret
+
+; fat_print_info: "FAT16 32768 sectors 32481 clusters"
+fat_print_info:
+    push ax
+    push si
+    cmp byte [fat_is12], 0
+    je .f16
+    mov si, msg_fat12
+    call vga_puts
+    jmp .nums
+.f16:
+    mov si, msg_fat16
+    call vga_puts
+.nums:
+    mov al, ' '
+    call vga_putc
+    mov ax, [fat_totalsec]
+    call vga_putdec16
+    mov si, msg_secs
+    call vga_puts
+    mov ax, [fat_clusters]
+    call vga_putdec16
+    mov si, msg_clust
+    call vga_puts
+    mov si, msg_crlf
+    call vga_puts
+    pop si
+    pop ax
+    ret
+
 ; ===================== kernel data =====================
 tick_count   dw 0
 bda_equip    dw 0
@@ -156,11 +272,32 @@ vga_row      dw 0
 vga_col      dw 0
 vga_attr     db 0x07
 
-msg_banner   db 'mt8086 M1 raw kernel', 13, 10, 0
+msg_banner   db 'mt8086 M2 raw kernel', 13, 10, 0
 msg_mem      db 'BDA mem: ', 0
 msg_equip    db 'K  equip: ', 0
 msg_tick     db 'Tick: ', 0
 msg_crlf     db 13, 10, 0
+
+msg_ata      db 'ATA: ', 0
+msg_pm       db 'P.M ', 0
+msg_ps       db 'P.S ', 0
+msg_sm       db 'S.M ', 0
+msg_ss       db 'S.S ', 0
+msg_fat12    db 'FAT12', 0
+msg_fat16    db 'FAT16', 0
+msg_secs     db ' sectors, ', 0
+msg_clust    db ' clusters', 13, 10, 0
+msg_no_fs    db 'No FAT volume found', 13, 10, 0
+msg_no_file  db 'HELLO.TXT not found', 13, 10, 0
+msg_hello_head db '--- HELLO.TXT ---', 13, 10, 0
+msg_fdc_ok   db 'FDC: A: LBA0 read ok', 0
+msg_fdc_bpb  db ' (BPB 55AA)', 0
+msg_fdc_fail db 'FDC: A: read failed', 0
+
+name_hello   db 'HELLO.TXT', 0
+
+demo_file_buf times 4096 db 0
+floppy_buf   times 512 db 0
 
 align 4
 kernel_stack:
