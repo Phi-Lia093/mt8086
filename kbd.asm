@@ -1,8 +1,11 @@
 ; ============================================================
 ; kbd.asm - 8042/PS2 keyboard driver (IRQ1) with ring buffer.
-; Scancode set 1. ISR translates the scancode to ASCII, pushes it
-; into a 64-byte ring buffer, and wakes any task blocked on
-; SYS_GETC (TCB_STATE_KBD). Never switches context.
+; Scancode set 1. ISR translates the scancode to ASCII and either
+; delivers it directly to the first task blocked on a console read
+; (TCB_STATE_KBD - it writes the char into the task's pending buffer
+; and sets the task's saved-frame AX to 1 = bytes read), or, if no
+; task is blocked, pushes it into a 64-byte ring buffer.
+; Never switches context.
 ; ============================================================
 
 ; kbd_init: flush any pending output-buffer bytes (BIOS leftovers)
@@ -23,14 +26,14 @@ kbd_init:
     pop ax
     ret
 
-; kbd_isr: IRQ1 handler. Read scancode, translate, enqueue,
-; wake kbd-blocked tasks, EOI.
+; kbd_isr: IRQ1 handler. Read scancode, translate, deliver/enqueue, EOI.
 kbd_isr:
     push ax
     push bx
     push cx
     push dx
     push si
+    push di
     push ds
     mov ax, KERNEL_SEG
     mov ds, ax
@@ -44,7 +47,33 @@ kbd_isr:
     mov al, [kbd_table + bx]
     test al, al
     jz .eoi                 ; unmapped key (shift/ctrl/alt...)
-    ; enqueue into the ring buffer
+    mov [kbd_pend], al      ; save the char
+    ; is any task blocked on a console read? deliver directly.
+    mov cx, N_TASKS
+    xor bx, bx
+.wake_loop:
+    call task_slot_free
+    jz .wake_next           ; free slot -> skip
+    call tcb_ptr
+    cmp byte [es:TCB_STATE], TCB_STATE_KBD
+    jne .wake_next
+    ; deliver to this task: char -> its pending buffer, frame AX = 1
+    mov al, [kbd_pend]
+    mov byte [es:TCB_STATE], 1
+    mov dx, [es:TCB_RDSEG]  ; buffer segment
+    mov di, [es:TCB_RDBCK]  ; buffer offset
+    push es
+    mov es, dx
+    mov [es:di], al
+    pop es
+    mov si, [es:TCB_SP]     ; saved frame sp
+    mov word [es:si], 1     ; frame AX = bytes read
+    jmp .eoi
+.wake_next:
+    inc bx
+    loop .wake_loop
+    ; no blocked reader: enqueue into the ring buffer
+    mov al, [kbd_pend]
     mov bx, [kbd_tail]
     mov si, kbd_buf
     mov [si + bx], al
@@ -54,24 +83,12 @@ kbd_isr:
     xor bx, bx
 .no_wrap:
     mov [kbd_tail], bx
-    ; wake tasks blocked waiting for a key
-    mov cx, N_TASKS
-    xor bx, bx
-.wake_loop:
-    call task_slot_free
-    jz .wake_next        ; free slot -> skip
-    call tcb_ptr
-    cmp byte [es:TCB_STATE], TCB_STATE_KBD
-    jne .wake_next
-    mov byte [es:TCB_STATE], 1
-.wake_next:
-    inc bx
-    loop .wake_loop
 .eoi:
     mov al, PIC_EOI
     out PIC1_CMD, al
     pop ds
     pop si
+    pop di
     pop dx
     pop cx
     pop bx
@@ -101,6 +118,7 @@ kbd_getc:
 kbd_buf  times KBD_BUF_LEN db 0
 kbd_head dw 0
 kbd_tail dw 0
+kbd_pend db 0               ; pending char while the wake scan runs
 
 ; scancode set 1 -> ASCII (index = scancode), 0 = unmapped
 kbd_table:

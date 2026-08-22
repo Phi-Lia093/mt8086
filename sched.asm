@@ -73,7 +73,8 @@ task_load_com:
     ; pages = ceil((size + TCB 0x100 + entry 0x100 + stack 0x1000)/0x1000)
     mov ax, [ld_size]
     add ax, 0x21FF
-    shr ax, 12
+    mov cl, 12
+    shr ax, cl
     cmp ax, 16
     ja .fail                     ; needs more than one 64KB window
     mov [ld_pages], ax

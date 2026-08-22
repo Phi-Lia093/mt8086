@@ -31,22 +31,10 @@ syscall_isr:
     mov ax, [bp-16]           ; old ax -> ah = syscall number
     cmp ah, SYS_EXIT
     je .exit
-    cmp ah, SYS_WRITE
-    je .write
-    cmp ah, SYS_PUTS
-    je .puts
-    cmp ah, SYS_PRINT_CHAR
-    je .print_char
     cmp ah, SYS_SLEEP
     je .sleep
     cmp ah, SYS_YIELD
     je .yield
-    cmp ah, SYS_GET_TICK
-    je .get_tick
-    cmp ah, SYS_GOTO_XY
-    je .goto_xy
-    cmp ah, SYS_GETC
-    je .getc
     cmp ah, SYS_FORK
     je .fork
     cmp ah, SYS_EXEC
@@ -79,55 +67,12 @@ syscall_isr:
     je .readdir
     cmp ah, SYS_BRK
     je .brk
-    cmp ah, SYS_CLEAR_ROW
-    je .clear_row
     cmp ah, SYS_TIME
     je .time
     cmp ah, SYS_UNAME
     je .uname
-    jmp .done
-
-.goto_xy:
-    ; AL = row, CL = col
-    mov ax, [bp-16]
-    xor ah, ah
-    mov [vga_row], ax
-    mov ax, [bp-12]
-    xor ah, ah
-    mov [vga_col], ax
-    call vga_sync_cursor
-    jmp .done
-
-.getc:
-    ; Non-blocking read: AX = next buffered char, or 0xFFFF if none.
-    ; (The shell task spins on getc + yield; blocking-getc wakeups
-    ;  were racy under IRQ1. Keeping this simple and deterministic.)
-    call kbd_getc
-    mov [bp-16], ax
-    jmp .done
-
-.get_tick:
-    mov ax, [tick_count]
-    mov [bp-16], ax           ; return value in AX
-    jmp .done
-
-.write:
-    ; DS:SI = string, CX = length (string lives in caller's DS)
-    mov si, [bp-8]
-    mov cx, [bp-12]
-    mov ds, [bp-2]
-    call vga_write_cx
-    jmp .done
-
-.puts:
-    mov si, [bp-8]
-    mov ds, [bp-2]
-    call vga_puts
-    jmp .done
-
-.print_char:
-    mov ax, [bp-16]
-    call vga_putc
+    cmp ah, SYS_IOCTL
+    je .ioctl
     jmp .done
 
 .sleep:
@@ -254,17 +199,16 @@ syscall_isr:
 .brk_kern:
     mov ax, 0xFFFF
     jmp .done_ret
-.clear_row:
-    ; SYS_CLEAR_ROW: AL = row
-    mov ax, [bp-16]
-    xor ah, ah
-    call vga_clear_row
-    xor ax, ax
-    jmp .done_ret
 .dup:
     mov ax, [bp-14]          ; fd
     mov bx, bp
     call fd_dup
+    jmp .done_ret
+.ioctl:
+    mov ax, [bp-14]          ; fd
+    mov cx, [bp-12]          ; data
+    mov bx, bp
+    call fd_ioctl
     jmp .done_ret
 
 .done_ret:

@@ -24,7 +24,7 @@ DISK_SIZE_MB = 16
 DISK_SIZE = $(shell echo $$(($(DISK_SIZE_MB) * 1024 * 1024)))
 
 # shared defines + driver modules included by system.asm
-KERNEL_SRCS = defs.inc pmm.asm pic.asm pit.asm vga.asm syscall.asm sched.asm kbd.asm disk.asm floppy.asm fat16.asm fd.asm dir.asm shell.asm
+KERNEL_SRCS = defs.inc pmm.asm pic.asm pit.asm vga.asm syscall.asm sched.asm kbd.asm disk.asm floppy.asm fat16.asm fd.asm dir.asm
 
 .PHONY: all
 all: $(DISK_IMG) $(FAT16_IMG) $(FLOPPY_IMG)

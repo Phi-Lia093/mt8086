@@ -1,24 +1,20 @@
 ; ============================================================
-; task5.asm - SHELL.COM for mt8086 (M4g mini-shell)
+; task5.asm - SHELL.COM for mt8086 (mini-shell)
 ; Assembled to a .COM (entry at 0x100, ds=es=ss=cs=task segment).
-; Uses only SYS_* calls (no raw FAT access). Commands:
-;   ls            - list the cwd (SYS_READDIR)
-;   cd <path>     - SYS_CHDIR
-;   cat <file>    - open/read/write (SYS_OPEN/READ/WRITE/CLOSE)
-;   mkdir <dir>   - SYS_MKDIR
-;   exec <com>    - SYS_EXEC
-;   exit / ESC    - SYS_EXIT
+; All I/O goes through the console device (fd 0):
+;   write(fd0)  - text (kernel handles \n \t \b and the cursor)
+;   read(fd0)   - blocking, returns 1 char
+;   ioctl(0,0)  - clear screen
+; Commands:
+;   ls  /  cd <path>  /  cat <file>  /  mkdir <dir>  /  exec <com>  /  exit
 ; ============================================================
 org 0x100
 bits 16
 
-; ---- constants (syscall numbers) ----
+; ---- syscall numbers ----
 SYS_EXIT    equ 0
-SYS_WRITE   equ 1
-SYS_PUTS    equ 2
-SYS_PRINT   equ 3
+SYS_SLEEP   equ 4
 SYS_YIELD   equ 5
-SYS_GETC    equ 8
 SYS_OPEN    equ 14
 SYS_READ    equ 15
 SYS_FDWRITE equ 16
@@ -27,88 +23,71 @@ SYS_MKDIR   equ 19
 SYS_CHDIR   equ 20
 SYS_EXEC    equ 10
 SYS_READDIR equ 25
-SYS_CLEAR   equ 27
+SYS_IOCTL   equ 28
 
 start:
-    ; banner at row 20 (rows 21-23 stay as the scroll/command area)
-    mov al, 20
-    mov cl, 0
-    mov ah, 7
-    int 0x30
+    ; clear the screen, write the banner
+    mov bx, 0
+    xor cx, cx
+    mov ah, SYS_IOCTL
+    int 30h
     mov si, msg_banner
-    mov ah, SYS_PUTS
-    int 0x30
+    call puts_fd
+    mov si, msg_crlf
+    call puts_fd
 
 main_loop:
-    ; prompt at row 21 (each command's output scrolls within 21-23)
-    mov al, 21
-    mov cl, 0
-    mov ah, 7
-    int 0x30
     mov si, msg_prompt
-    mov ah, SYS_PUTS
-    int 0x30
+    call puts_fd
 
-    ; read a line into line_buf (bx = cursor, cx = len)
-    mov bx, line_buf
-    xor cx, cx
+    ; read a line into line_buf (blocking, 1 char at a time)
+    mov di, line_buf
 .readline:
-    mov ah, SYS_GETC
-    int 0x30
-    cmp ax, 0xFFFF
-    jne .have_key
-    mov ah, SYS_YIELD       ; no key: yield, let others run
-    int 0x30
-    jmp .readline
-.have_key:
+    mov bx, 0               ; fd 0
+    mov cx, chbuf
+    mov dx, 1               ; request 1 char
+    mov ah, SYS_READ
+    int 30h
+    mov al, [chbuf]
     cmp al, 13
     je .done
     cmp al, 27
     je .exit
     cmp al, 8
     je .back
-    ; echo at the prompt line, col = 8 + len (cx)
-    push ax
-    push cx
-    mov al, 21
-    add cl, 8                ; col = 8 + cx
-    mov ah, 7
-    int 0x30                 ; goto_xy(21, 8+cx)
-    pop cx
-    pop ax
-    push ax
-    mov ah, SYS_PRINT
-    int 0x30
-    pop ax
-    cmp cx, 60
-    jae .readline           ; line full: drop
-    mov [bx], al
-    inc bx
-    inc cx
+    ; echo the char, then store it
+    xor bx, bx              ; fd 0
+    mov cx, chbuf           ; buf offset
+    mov dx, 1               ; len
+    mov ah, SYS_FDWRITE
+    int 30h
+    mov al, [chbuf]
+    mov [di], al
+    inc di
+    mov ax, di
+    sub ax, line_buf
+    cmp ax, 60
+    jb .readline            ; line too long: drop further input
     jmp .readline
 .back:
-    ; backspace
-    cmp cx, 0
+    ; backspace: erase on screen and step back in the buffer
+    cmp di, line_buf
     je .readline
-    dec cx
-    dec bx
-    mov byte [bx], ' '
-    mov si, msg_bs
-    mov ah, SYS_PUTS
-    int 0x30
+    dec di
+    mov si, msg_bs          ; "\b \b"
+    call puts_fd
     jmp .readline
 .done:
-    mov byte [bx], 0
-    ; (no CRLF here: the prompt redraws at row 21, output goes to row 22)
-
-    ; parse the line
+    mov byte [di], 0
+    mov si, msg_crlf
+    call puts_fd
     mov si, line_buf
     call parse_line
     jmp main_loop
 .exit:
     mov ah, SYS_EXIT
     mov bx, 0
-    int 0x30
+    int 30h
 
 ; ---- command dispatch ----
 ; in: ds:si = command line. First token compared against each command.
@@ -164,27 +143,16 @@ parse_line:
     jc .not_exit
     jmp .exit_cmd
 .not_exit:
-    call msg_row22
     mov si, msg_unknown
-    mov ah, SYS_PUTS
-    int 0x30
+    call puts_fd
+    mov si, msg_crlf
+    call puts_fd
 .done:
     ret
 .exit_cmd:
     mov ah, SYS_EXIT
     mov bx, 0
-    int 0x30
-
-; msg_row22: position the output cursor at row 22, col 0 (clobbers ax, cl)
-msg_row22:
-    mov al, 22
-    mov ah, SYS_CLEAR
-    int 0x30
-    mov al, 22
-    mov cl, 0
-    mov ah, 7
-    int 0x30
-    ret
+    int 30h
 
 ; starts_with: is the string at ds:si prefixed by ds:di?
 ; out cf=0 if yes; si advanced past the command + one space.
@@ -213,39 +181,61 @@ starts_with:
     stc
     ret
 
-; cmd_ls: list the cwd via SYS_READDIR.
+; puts_fd: write the NUL-terminated string at ds:si to fd 0.
+puts_fd:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    mov di, si
+    xor cx, cx
+.len:
+    cmp byte [di], 0
+    je .emit
+    inc di
+    inc cx
+    jmp .len
+.emit:
+    jcxz .done
+    xor bx, bx              ; fd 0
+    mov dx, cx              ; len
+    mov cx, si              ; buf offset
+    mov ah, SYS_FDWRITE
+    int 30h
+.done:
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; cmd_ls: list the cwd via SYS_READDIR, names space-separated.
 cmd_ls:
-    ; clear + output at row 22 (below the prompt)
-    mov al, 22
-    mov ah, SYS_CLEAR
-    int 0x30
-    mov al, 22
-    mov cl, 0
-    mov ah, 7
-    int 0x30
     mov bx, 0                ; entry index
 .loop:
     mov cx, name_buf
     mov ah, SYS_READDIR
-    int 0x30
+    int 30h
     cmp ax, 0xFFFF
     je .err
     cmp ax, 1
     je .done
     mov si, name_buf
-    mov ah, SYS_PUTS
-    int 0x30
-    mov al, ' '
-    mov ah, SYS_PRINT
-    int 0x30
+    call puts_fd
+    mov si, msg_space
+    call puts_fd
     inc bx
     jmp .loop
 .err:
-    call msg_row22
     mov si, msg_err
-    mov ah, SYS_PUTS
-    int 0x30
+    call puts_fd
 .done:
+    mov si, msg_crlf
+    call puts_fd
     ret
 
 ; cmd_cd: cd <path>. ds:si = arg.
@@ -253,37 +243,29 @@ cmd_cd:
     cmp byte [si], 0
     je .usage
     mov ah, SYS_CHDIR
-    int 0x30
+    int 30h
     jc .err
     ret
 .usage:
-    call msg_row22
     mov si, msg_usage
-    mov ah, SYS_PUTS
-    int 0x30
+    call puts_fd
+    mov si, msg_crlf
+    call puts_fd
     ret
 .err:
-    call msg_row22
     mov si, msg_cd_err
-    mov ah, SYS_PUTS
-    int 0x30
+    call puts_fd
+    mov si, msg_crlf
+    call puts_fd
     ret
 
 ; cmd_cat: cat <file>. open/read/write in 64-byte chunks.
 cmd_cat:
     cmp byte [si], 0
     je .usage
-    ; output at row 22
-    mov al, 22
-    mov ah, SYS_CLEAR
-    int 0x30
-    mov al, 22
-    mov cl, 0
-    mov ah, 7
-    int 0x30
     mov ah, SYS_OPEN
     mov cx, 0                ; read mode
-    int 0x30
+    int 30h
     jc .open_err
     mov bx, ax               ; fd
 .loop:
@@ -291,42 +273,45 @@ cmd_cat:
     mov cx, name_buf
     mov dx, 64
     mov ah, SYS_READ
-    int 0x30
+    int 30h
     cmp ax, 0xFFFF
     je .read_err
     test ax, ax
     jz .close
     push ax
-    mov si, name_buf
-    mov cx, ax
-    mov ah, SYS_WRITE
-    int 0x30
+    xor bx, bx               ; fd 0 (console)
+    mov cx, name_buf        ; buf offset
+    mov dx, ax              ; len = bytes read
+    mov ah, SYS_FDWRITE
+    int 30h
     pop ax
     pop bx
     jmp .loop
 .close:
     pop bx
     mov ah, SYS_CLOSE
-    int 0x30
+    int 30h
     ret
 .read_err:
     pop bx
-    call msg_row22
+    mov ah, SYS_CLOSE
+    int 30h
     mov si, msg_read_err
-    mov ah, SYS_PUTS
-    int 0x30
+    call puts_fd
+    mov si, msg_crlf
+    call puts_fd
     ret
 .open_err:
-    call msg_row22
     mov si, msg_open_err
-    mov ah, SYS_PUTS
-    int 0x30
+    call puts_fd
+    mov si, msg_crlf
+    call puts_fd
     ret
 .usage:
-    call msg_row22
     mov si, msg_usage
-    mov ah, SYS_PUTS
-    int 0x30
+    call puts_fd
+    mov si, msg_crlf
+    call puts_fd
     ret
 
 ; cmd_mkdir: mkdir <dir>.
@@ -334,20 +319,20 @@ cmd_mkdir:
     cmp byte [si], 0
     je .usage
     mov ah, SYS_MKDIR
-    int 0x30
+    int 30h
     jc .err
     ret
 .usage:
-    call msg_row22
     mov si, msg_usage
-    mov ah, SYS_PUTS
-    int 0x30
+    call puts_fd
+    mov si, msg_crlf
+    call puts_fd
     ret
 .err:
-    call msg_row22
     mov si, msg_mkdir_err
-    mov ah, SYS_PUTS
-    int 0x30
+    call puts_fd
+    mov si, msg_crlf
+    call puts_fd
     ret
 
 ; cmd_exec: exec <com>.
@@ -355,45 +340,39 @@ cmd_exec:
     cmp byte [si], 0
     je .usage
     mov ah, SYS_EXEC
-    int 0x30
-    call msg_row22
+    int 30h
     mov si, msg_exec_err
-    mov ah, SYS_PUTS
-    int 0x30
+    call puts_fd
+    mov si, msg_crlf
+    call puts_fd
     ret
 .usage:
-    call msg_row22
     mov si, msg_usage
-    mov ah, SYS_PUTS
-    int 0x30
+    call puts_fd
+    mov si, msg_crlf
+    call puts_fd
     ret
 
 ; ---- data ----
 line_buf  times 64 db 0
-name_buf  times 13 db 0
+name_buf  times 64 db 0
+chbuf     db 0
 str_ls    db 'ls', 0
 str_cd    db 'cd', 0
 str_cat   db 'cat', 0
 str_mkdir db 'mkdir', 0
 str_exec  db 'exec', 0
 str_exit  db 'exit', 0
-msg_banner db 'mt8086 mini-shell (ls/cd/cat/mkdir/exec/exit)', 13, 10, 0
-msg_prompt db 'mt8086> ', 0
-msg_bs     db 8, ' ', 8, 0
+msg_banner  db 'mt8086 mini-shell (ls/cd/cat/mkdir/exec/exit)', 0
+msg_prompt  db 'mt8086> ', 0
+msg_bs      db 8, ' ', 8, 0
+msg_space   db ' ', 0
+msg_crlf    db 13, 10, 0
 msg_unknown db 'unknown command', 0
-msg_usage  db 'usage', 0
-msg_cd_err db 'cd: no such dir', 0
-msg_err    db 'ls: error', 0
+msg_usage   db 'usage', 0
+msg_cd_err  db 'cd: no such dir', 0
+msg_err     db 'ls: error', 0
 msg_open_err db 'cat: open failed', 0
 msg_read_err db 'cat: read error', 0
 msg_mkdir_err db 'mkdir: failed', 0
-msg_exec_err db 'exec: failed', 0
-
-    ; parse the line
-    mov si, line_buf
-    call parse_line
-    jmp main_loop
-.exit:
-    mov ah, SYS_EXIT
-    mov bx, 0
-    int 0x30
+msg_exec_err  db 'exec: failed', 0

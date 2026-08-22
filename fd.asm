@@ -1,86 +1,116 @@
 ; ============================================================
-; fd.asm - file descriptor layer (M4e)
+; fd.asm - file descriptor layer
 ; ============================================================
-; fds 0/1/2 = console (kbd / VGA / VGA), fds 3-7+ = files.
-; The fd table lives in the current task's TCB (TCB_FDTAB) for
-; tasks, or in kernel BSS (fd_kern_tab) for kernel-context tests.
-; Each table entry is 16 bytes (FD_TYPE..FD_PAD in defs.inc).
+; fds 0-255 are system "device files" (0 = console). fds 256+ are
+; open files backed by a kernel-global fdtab (fd = FD_BASE + index).
+; Each entry is 16 bytes (FD_OWNER..FD_DIROFF in defs.inc); the owner
+; pid guards access (kernel context owns owner==0 entries).
 ;
-; During a call the entry is mirrored into kernel scratch fd_ent
-; (same layout), worked on, and written back - so we never fight
-; over the es segment (table vs. caller buffer).
+; During a call the entry is mirrored into kernel scratch fd_ent,
+; worked on, and written back.
 ;
 ; Syscall ABI: handlers receive bx = bp (syscall frame base, frame
 ; on SS) and read args from the frame. Error = AX=0xFFFF + CF.
 ; ============================================================
 
-; fd_base: out es = fd table segment, di = table offset
-fd_base:
-    cmp word [cur_task], 0xFFFF
-    je .kern
-    push bx
-    mov bx, [cur_task]
-    call tcb_ptr
-    mov di, TCB_FDTAB
-    pop bx
-    ret
-.kern:
-    mov ax, KERNEL_SEG
-    mov es, ax
-    mov di, fd_kern_tab
-    ret
-
-; fd_entry_off: in bx = fd (3..n), es:di = table base
-; out si = absolute entry offset
-fd_entry_off:
-    sub bx, 3
-    shl bx, 1
-    shl bx, 1
-    shl bx, 1
-    shl bx, 1               ; bx = (fd-3)*16
-    mov ax, di
-    add ax, bx
+; fd_entry: in ax = fd. out si = offset into fdtab (kernel DS).
+; cf=0 ok; cf=1 bad fd (not in the 256+ file range).
+fd_entry:
+    sub ax, FD_BASE
+    jb .bad
+    cmp ax, N_OFILES
+    jae .bad
+    shl ax, 1
+    shl ax, 1
+    shl ax, 1
+    shl ax, 1               ; ax = (fd-256)*16
     mov si, ax
+    clc
+    ret
+.bad:
+    stc
     ret
 
-; fd_ent_load: copy the table entry at es:si into kernel fd_ent
+; fd_ent_load: copy the fdtab entry for [fd_num] into kernel fd_ent.
+; out cf=0 ok. Uses kernel DS/es.
 fd_ent_load:
-    push ds
     push ax
+    push cx
     push si
     push di
-    push cx
-    mov ax, es
-    mov ds, ax
+    push ds
+    push es
     mov ax, KERNEL_SEG
+    mov ds, ax
     mov es, ax
+    mov ax, [fd_num]
+    call fd_entry
+    jc .err
+    add si, fdtab
     mov di, fd_ent
     mov cx, 8               ; 16 bytes = 8 words
     rep movsw
-    pop cx
+    clc
+    jmp .done
+.err:
+    stc
+.done:
+    pop es
+    pop ds
     pop di
     pop si
+    pop cx
     pop ax
-    pop ds
     ret
 
-; fd_ent_store: copy kernel fd_ent into the table entry at es:di
+; fd_ent_store: copy kernel fd_ent back into the fdtab entry for [fd_num].
 fd_ent_store:
-    push ds
     push ax
+    push cx
     push si
     push di
-    push cx
+    push ds
+    push es
     mov ax, KERNEL_SEG
     mov ds, ax
-    mov si, fd_ent
+    mov es, ax
+    mov ax, [fd_num]
+    call fd_entry
+    jc .err
+    add si, fdtab
+    mov di, fd_ent
     mov cx, 8
     rep movsw
-    pop cx
+    clc
+    jmp .done
+.err:
+    stc
+.done:
+    pop es
+    pop ds
     pop di
     pop si
+    pop cx
     pop ax
-    pop ds
+    ret
+
+; fd_owner_check: is the fd_ent entry owned by the current caller?
+; (kernel context owns owner==0 entries). cf=1 not owned.
+fd_owner_check:
+    mov ax, [cur_task]
+    cmp ax, 0xFFFF
+    je .kern
+    cmp ax, [fd_ent+FD_OWNER]
+    jne .bad
+    clc
+    ret
+.kern:
+    cmp word [fd_ent+FD_OWNER], 0
+    jne .bad
+    clc
+    ret
+.bad:
+    stc
     ret
 
 ; fd_sector_lba: compute the LBA of a sector within a cluster.
@@ -262,25 +292,33 @@ fd_open:
 .cpd:
     mov ax, KERNEL_SEG
     mov ds, ax
-    ; find a free fd slot
-    call fd_base
-    mov si, di
-    mov cx, 8
+    ; find a free fd slot (owner == 0)
+    mov ax, KERNEL_SEG
+    mov es, ax
+    mov si, fdtab
+    mov cx, N_OFILES
 .find:
-    cmp byte [es:si+FD_TYPE], 0
+    cmp word [es:si+FD_OWNER], 0
     je .fdslot
     add si, 16
     loop .find
     jmp .err
 .fdslot:
     mov ax, si
-    sub ax, di
+    sub ax, fdtab
     shr ax, 1
     shr ax, 1
     shr ax, 1
-    shr ax, 1               ; ax = (slot offset)/16 = index
-    add ax, 3
+    shr ax, 1               ; ax = slot index
+    add ax, FD_BASE
     mov [fd_num], ax
+    ; owner = current pid (kernel context: 0)
+    mov ax, [cur_task]
+    cmp ax, 0xFFFF
+    jne .have_owner
+    xor ax, ax
+.have_owner:
+    mov [es:si+FD_OWNER], ax
     ; split the path: find the last '/' (bx = its offset, 0 = none)
     mov si, fd_path
     xor bx, bx
@@ -404,11 +442,9 @@ fd_open:
     mov ax, [fd_ent+FD_FIRST]
     mov [fd_ent+FD_CUR], ax
     ; store into the table
-    call fd_base
-    mov bx, [fd_num]
-    call fd_entry_off
-    mov di, si
+    mov ax, [fd_num]
     call fd_ent_store
+    jc .err
     mov ax, [fd_num]
     clc
     ret
@@ -430,19 +466,14 @@ fd_read:
     mov ax, [fd_num]
     cmp ax, 0
     je .kbd
-    cmp ax, 1
-    je .err                  ; cannot read from VGA fds
-    cmp ax, 2
-    je .err
-    cmp ax, 3
-    jb .err
-    cmp ax, 10
-    ja .err
+    cmp ax, FD_BASE
+    jb .err                  ; reserved device fds: no such device
     ; file read
-    call fd_base
-    mov bx, [fd_num]
-    call fd_entry_off
+    mov ax, [fd_num]
     call fd_ent_load
+    jc .err
+    call fd_owner_check
+    jc .err
     cmp byte [fd_ent+FD_TYPE], 1
     jne .err
     mov ax, [fd_len]
@@ -493,16 +524,13 @@ fd_read:
     mov ax, [fd_ent+FD_POS]
     add ax, [fd_n]
     mov [fd_ent+FD_POS], ax
-    call fd_base
-    mov bx, [fd_num]
-    call fd_entry_off
-    mov di, si
+    mov ax, [fd_num]
     call fd_ent_store
     mov ax, [fd_n]
     clc
     ret
 .kbd:
-    ; fd 0 = keyboard; blocking for tasks, non-blocking for the kernel
+    ; fd 0 = console: blocking read, returns exactly 1 char
     call kbd_getc
     cmp ax, 0xFFFF
     jne .kbd_got
@@ -510,12 +538,16 @@ fd_read:
     je .eof                  ; kernel context: no data, return 0
     mov bx, [cur_task]
     call tcb_ptr
+    mov ax, [fd_caller_ds]
+    mov [es:TCB_RDSEG], ax   ; pending buffer segment
+    mov ax, [fd_buf_off]
+    mov [es:TCB_RDBCK], ax   ; pending buffer offset
     mov byte [es:TCB_STATE], TCB_STATE_KBD
     mov bx, [fd_bp]
-    mov word [ss:bx-16], 0xFFFF   ; task wakes with AX=0xFFFF, retries
+    mov word [ss:bx-16], 0xFFFF   ; placeholder; kbd_isr sets AX=1
     call sched_save_frame
     call sched_switch
-    ; never returns here for a task
+    ; never returns here for a task (iret delivers char + AX=1)
 .kbd_got:
     mov bx, ax               ; saved char
     mov ax, [fd_caller_ds]
@@ -546,29 +578,25 @@ fd_write:
     mov [fd_caller_ds], ax
     mov ax, [fd_num]
     cmp ax, 0
-    je .err                  ; cannot write to stdin
-    cmp ax, 1
     je .console
-    cmp ax, 2
-    je .console
-    cmp ax, 3
-    jb .err
-    cmp ax, 10
-    ja .err
-    call fd_base
-    mov bx, [fd_num]
-    call fd_entry_off
+    cmp ax, FD_BASE
+    jb .err                  ; reserved device fds: no such device
+    mov ax, [fd_num]
     call fd_ent_load
+    jc .err
+    call fd_owner_check
+    jc .err
     cmp byte [fd_ent+FD_TYPE], 1
     jne .err
     cmp byte [fd_ent+FD_MODE], 0
     je .err                  ; read-only fd
     jmp fd_file_write
 .console:
+    ; fd 0: console write, the kernel handles the cursor
     mov si, [fd_buf_off]
-    mov ds, [fd_caller_ds]
     mov cx, [fd_len]
-    call vga_write_cx
+    mov ds, [fd_caller_ds]
+    call vga_con_write
     mov ax, KERNEL_SEG
     mov ds, ax
     mov ax, [fd_len]
@@ -633,9 +661,9 @@ fd_file_write:
     mov [fd_ent+FD_SIZE], ax
 .sz_ok:
     ; copy caller buf -> fat_sector_buf+off (ds=caller, es=KERNEL)
+    mov si, [fd_buf_off]
     mov ax, [fd_caller_ds]
     mov ds, ax
-    mov si, [fd_buf_off]
     mov ax, KERNEL_SEG
     mov es, ax
     mov di, [fd_ent+FD_POS]
@@ -670,19 +698,13 @@ fd_file_write:
     jc .err
     jmp .loop
 .done:
-    call fd_base
-    mov bx, [fd_num]
-    call fd_entry_off
-    mov di, si
+    mov ax, [fd_num]
     call fd_ent_store
     mov ax, [fd_ret]
     clc
     ret
 .err:
-    call fd_base
-    mov bx, [fd_num]
-    call fd_entry_off
-    mov di, si
+    mov ax, [fd_num]
     call fd_ent_store
     mov ax, 0xFFFF
     stc
@@ -692,13 +714,19 @@ fd_file_write:
 fd_close:
     mov [fd_bp], bx
     mov [fd_num], ax
-    cmp ax, 3
-    jb .ok                   ; console fds: no-op
-    cmp ax, 10
-    ja .err
-    call fd_base
-    mov bx, [fd_num]
-    call fd_entry_off
+    cmp ax, FD_BASE
+    jb .ok                   ; device fds: no-op
+    mov ax, [fd_num]
+    call fd_ent_load
+    jc .err
+    call fd_owner_check
+    jc .err
+    mov ax, KERNEL_SEG
+    mov es, ax
+    mov ax, [fd_num]
+    call fd_entry
+    jc .err
+    add si, fdtab
     mov cx, 8
     xor ax, ax
 .clr:
@@ -719,28 +747,18 @@ fd_lseek:
     mov [fd_bp], bx
     mov [fd_num], ax
     mov [fd_off], cx
-    cmp ax, 0
-    je .err
-    cmp ax, 1
-    je .err
-    cmp ax, 2
-    je .err
-    cmp ax, 3
-    jb .err
-    cmp ax, 10
-    ja .err
-    call fd_base
-    mov bx, [fd_num]
-    call fd_entry_off
+    cmp ax, FD_BASE
+    jb .err                  ; devices are not seekable
+    mov ax, [fd_num]
     call fd_ent_load
+    jc .err
+    call fd_owner_check
+    jc .err
     cmp byte [fd_ent+FD_TYPE], 1
     jne .err
     mov ax, [fd_off]
     mov [fd_ent+FD_POS], ax
-    call fd_base
-    mov bx, [fd_num]
-    call fd_entry_off
-    mov di, si
+    mov ax, [fd_num]
     call fd_ent_store
     mov ax, [fd_off]
     clc
@@ -755,43 +773,152 @@ fd_lseek:
 fd_dup:
     mov [fd_bp], bx
     mov [fd_num], ax
-    cmp ax, 3
-    jb .err
-    cmp ax, 10
-    ja .err
-    call fd_base
-    ; find a free slot
-    mov si, di
-    mov cx, 8
+    cmp ax, FD_BASE
+    jb .device
+    mov ax, KERNEL_SEG
+    mov es, ax
+    mov si, fdtab
+    mov cx, N_OFILES
 .find:
-    cmp byte [es:si+FD_TYPE], 0
+    cmp word [es:si+FD_OWNER], 0
     je .found
     add si, 16
     loop .find
     jmp .err
 .found:
     mov ax, si
-    sub ax, di
+    sub ax, fdtab
     shr ax, 1
     shr ax, 1
     shr ax, 1
     shr ax, 1
-    add ax, 3
+    add ax, FD_BASE
     mov [fd_dup_new], ax
-    ; load the source entry, store into the new slot
-    mov bx, [fd_num]
-    call fd_entry_off
+    ; load the source entry, store into the new slot (owner copied)
+    mov ax, [fd_num]
     call fd_ent_load
-    mov bx, [fd_dup_new]
-    call fd_entry_off
-    mov di, si
-    call fd_ent_store
+    jc .err
     mov ax, [fd_dup_new]
+    call fd_ent_store
+    jc .err
+    mov ax, [fd_dup_new]
+    clc
+    ret
+.device:
+    ; console dup = the shared console (fd 0); other device fds error
+    cmp ax, 0
+    jne .err
     clc
     ret
 .err:
     mov ax, 0xFFFF
     stc
+    ret
+
+; fd_ioctl: in ax = fd, cx = data, bx = bp. out ax = 0 ok, 0xFFFF+CF err.
+; Console (fd 0): data 0 = clear screen and home the cursor.
+fd_ioctl:
+    mov [fd_bp], bx
+    mov [fd_num], ax
+    mov [fd_off], cx
+    cmp ax, 0
+    jne .err
+    mov ax, [fd_off]
+    test ax, ax
+    jnz .err
+    call vga_console_clear
+    xor ax, ax
+    clc
+    ret
+.err:
+    mov ax, 0xFFFF
+    stc
+    ret
+
+; fd_close_pid: free every fdtab entry owned by pid in ax.
+; (used by exec/exit to drop a process's open files)
+fd_close_pid:
+    push ax
+    push bx
+    push cx
+    push si
+    push es
+    mov [fd_pid], ax
+    mov ax, KERNEL_SEG
+    mov es, ax
+    mov si, fdtab
+    mov cx, N_OFILES
+.loop:
+    mov ax, [es:si+FD_OWNER]
+    cmp ax, [fd_pid]
+    jne .next
+    mov word [es:si+FD_OWNER], 0
+.next:
+    add si, 16
+    loop .loop
+    pop es
+    pop si
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; fd_fork_inherit: copy every fdtab entry owned by pid in ax into a free
+; slot owned by pid in bx (fork: the child inherits open files).
+fd_fork_inherit:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    push es
+    mov [fd_pid], ax        ; parent
+    mov [fd_pid2], bx       ; child
+    mov ax, KERNEL_SEG
+    mov es, ax
+    mov si, fdtab
+    mov cx, N_OFILES
+.loop:
+    mov ax, [es:si+FD_OWNER]
+    cmp ax, [fd_pid]
+    jne .next
+    ; find a free slot for the copy
+    push cx
+    push si
+    mov di, fdtab
+    mov cx, N_OFILES
+.find:
+    cmp word [es:di+FD_OWNER], 0
+    je .found
+    add di, 16
+    loop .find
+    pop si
+    pop cx
+    jmp .next              ; table full: skip this fd
+.found:
+    ; copy 16 bytes si -> di
+    mov cx, 8
+.copy:
+    mov ax, [es:si]
+    mov [es:di], ax
+    add si, 2
+    add di, 2
+    loop .copy
+    mov ax, [fd_pid2]
+    mov [es:di+FD_OWNER-16], ax
+    pop si
+    pop cx
+.next:
+    add si, 16
+    loop .loop
+    pop es
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
     ret
 
 ; fd_selftest: exercise the fd layer (M4e demo).
@@ -1061,7 +1188,7 @@ fd_cmp:
     ret
 
 ; ---- fd data ----
-fd_kern_tab times 8*16 db 0        ; kernel-context fd table (selftest)
+fdtab       times N_OFILES*16 db 0   ; kernel-global open-file table (fd = 256+i)
 fd_ent      times 16 db 0          ; scratch mirror of a table entry
 fd_bp        dw 0
 fd_num       dw 0
@@ -1083,6 +1210,8 @@ fd_ws_cl     dw 0
 fd_ws_dirlba dw 0
 fd_ws_diroff dw 0
 fd_parent_cl dw 0
+fd_pid       dw 0
+fd_pid2      dw 0
 
 fd_hello_buf db 'Hello, mt8086!', 13, 10
 fd_hello_len equ $ - fd_hello_buf

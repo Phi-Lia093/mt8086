@@ -78,6 +78,7 @@ proc_exit:
     mov byte [es:TCB_STATE], 3
     mov ax, [es:TCB_PID]
     mov [proc_my_pid], ax    ; my pid
+    call fd_close_pid       ; free this task's open files
     mov ax, [es:TCB_PPID]
     mov [proc_my_ppid], ax   ; my ppid = the waiting parent's pid
     push es                  ; es is clobbered by the scan
@@ -244,6 +245,10 @@ proc_fork:
     inc word [next_pid]
     mov [es:TCB_PID], ax
     mov [proc_child_pid], ax
+    ; the child inherits the parent's open files
+    mov ax, [proc_my_pid]
+    mov bx, [proc_child_pid]
+    call fd_fork_inherit
     mov ax, [proc_my_pid]
     mov [es:TCB_PPID], ax
     mov byte [es:TCB_STATE], 1
@@ -316,12 +321,11 @@ proc_exec:
     mov di, TASK_ENTRY
     call fat_read_file
     jc .fail
-    ; reset the fd table (keep cwd), then rebuild the stack frame
-    mov es, [proc_cur_seg]
-    mov di, TCB_FDTAB
-    mov cx, 0x40             ; 8 fds x 16B = 128 bytes = 64 words
-    xor ax, ax
-    rep stosw
+    ; close all fds owned by this pid (keep cwd)
+    mov bx, [cur_task]
+    call tcb_ptr
+    mov ax, [es:TCB_PID]
+    call fd_close_pid
     mov ax, [proc_pages]
     mov cl, 12
     shl ax, cl

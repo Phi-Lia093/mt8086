@@ -277,3 +277,117 @@ vga_putdec16:
     call vga_putc
     pop ax                   ; ax = remainder, continue dividing
     ret
+
+; ============================================================
+; Console device text output (fd 0). The kernel tracks the cursor
+; in vga_row/vga_col. Handles the ASCII controls a console needs:
+;   \n (0x0A) newline+carriage, \r (0x0D) carriage, \t (0x09) tab
+;   to the next 8-column stop, \b (0x08) backspace. Printable
+;   0x20..0x7E are drawn; all other control bytes are ignored.
+; ============================================================
+
+; vga_con_putc: console putc for the byte in al.
+; Clobbers ax, bx, cx, di, es, ds.
+vga_con_putc:
+    push ax
+    push bx
+    push cx
+    push di
+    push es
+    push ds
+    mov bx, KERNEL_SEG
+    mov ds, bx
+    mov bx, VGA_SEG
+    mov es, bx
+    cmp al, 0x0A
+    je .nl
+    cmp al, 0x0D
+    je .cr
+    cmp al, 0x09
+    je .tab
+    cmp al, 0x08
+    je .bs
+    cmp al, 0x20
+    jb .done                 ; other control chars: ignore
+    cmp al, 0x7E
+    ja .done
+    ; printable: write the cell at the cursor
+    mov bx, ax               ; save char in bl
+    mov al, [vga_row]
+    mov cl, VGA_COLS
+    mul cl                   ; ax = row * 80
+    xor ch, ch
+    mov cl, [vga_col]
+    add ax, cx
+    shl ax, 1                ; *2 bytes per cell
+    mov di, ax
+    mov ax, bx
+    mov ah, [vga_attr]
+    mov [es:di], ax
+    inc word [vga_col]
+    mov ax, [vga_col]
+    cmp ax, VGA_COLS
+    jb .sync
+    jmp .nl                  ; wrap at the right edge
+.tab:
+    mov ax, [vga_col]
+    add ax, 8
+    and ax, 0xFFF8
+    cmp ax, VGA_COLS
+    jae .nl
+    mov [vga_col], ax
+    jmp .sync
+.bs:
+    cmp word [vga_col], 0
+    je .done
+    dec word [vga_col]
+    jmp .sync
+.cr:
+    mov word [vga_col], 0
+    jmp .sync
+.nl:
+    mov word [vga_col], 0
+    inc word [vga_row]
+    mov ax, [vga_row]
+    cmp ax, VGA_ROWS
+    jb .sync
+    call vga_scroll
+    mov word [vga_row], VGA_ROWS - 1
+.sync:
+    call vga_sync_cursor
+.done:
+    pop ds
+    pop es
+    pop di
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; vga_con_write: print CX bytes from DS:SI through the console.
+; Clobbers ax, cx, si.
+vga_con_write:
+    push ax
+    push cx
+    push si
+    jcxz .done
+.next:
+    lodsb
+    call vga_con_putc
+    loop .next
+.done:
+    pop si
+    pop cx
+    pop ax
+    ret
+
+; vga_console_clear: clear the screen and home the cursor (ioctl 0).
+vga_console_clear:
+    push ax
+    mov al, 0x07
+    call vga_clear
+    mov word [vga_row], 0
+    mov word [vga_col], 0
+    call vga_sync_cursor
+    pop ax
+    ret

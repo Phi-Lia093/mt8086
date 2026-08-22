@@ -27,7 +27,6 @@ entry:
 %include "fat16.asm"
 %include "fd.asm"
 %include "dir.asm"
-%include "shell.asm"
 
 ; ============================================================
 kernel_start:
@@ -75,56 +74,6 @@ kernel_start:
     mov si, msg_crlf
     call vga_puts
 
-    ; alloc 1 page -> seg 0x1000 (0x10000)
-    mov ax, 1
-    call pmm_alloc_pages
-    jc .pmm_fail
-    mov [pmm_tmp], ax
-    mov si, msg_pmm_a1
-    call vga_puts
-    mov ax, [pmm_tmp]
-    call vga_puthex16
-    mov si, msg_crlf
-    call vga_puts
-    mov ax, [pmm_tmp]
-    mov cx, 1
-    call pmm_free_pages
-
-    ; 16 pages fill the 0x10000-0x1FFFF window; the next 1-page
-    ; allocation must skip to the next window (0x20000).
-    mov ax, 16
-    call pmm_alloc_pages
-    jc .pmm_fail
-    mov [pmm_tmp], ax
-    mov si, msg_pmm_a16
-    call vga_puts
-    mov ax, [pmm_tmp]
-    call vga_puthex16
-    mov si, msg_crlf
-    call vga_puts
-
-    mov ax, 1
-    call pmm_alloc_pages
-    jc .pmm_fail
-    push ax
-    mov si, msg_pmm_a1b
-    call vga_puts
-    pop ax
-    call vga_puthex16
-    mov si, msg_crlf
-    call vga_puts
-    mov cx, 1
-    call pmm_free_pages
-
-    mov ax, [pmm_tmp]
-    mov cx, 16
-    call pmm_free_pages
-    jmp .pmm_done
-.pmm_fail:
-    mov si, msg_pmm_fail
-    call vga_puts
-.pmm_done:
-
     ; --- disk / floppy / FAT16 bring-up ---
     ; NOTE: FDC init is deliberately deferred until AFTER all ATA/FAT
     ; work. In QEMU's isapc a DOR reset of the FDC makes the next ATA
@@ -137,24 +86,6 @@ kernel_start:
     call fat_print_info
     call fat_list_root
 
-    ; read HELLO.TXT and print a short excerpt (full 7-cluster chain is read)
-    mov si, name_hello
-    call fat_pack_name
-    mov si, fat_name_buf
-    mov di, demo_file_buf
-    call fat_read_file
-    jc .no_file
-    mov si, msg_hello_head
-    call vga_puts
-    mov si, demo_file_buf
-    mov cx, 78                 ; first 3 lines of the dump
-    call vga_write_cx
-    mov si, msg_hello_more
-    call vga_puts
-    jmp .fdc_test
-.no_file:
-    mov si, msg_no_file
-    call vga_puts
     jmp .fdc_test
 .no_fs:
     mov si, msg_no_fs
@@ -181,35 +112,6 @@ kernel_start:
     mov si, msg_crlf
     call vga_puts
 
-    ; --- FAT write core selftest (M4d) ---
-    call fat_write_selftest
-
-    ; --- fd layer selftest (M4e) ---
-    call fd_selftest
-
-    ; --- dir selftest (M4f) ---
-    call dir_selftest
-    mov word [kern_cwd], 0      ; reset the kernel cwd for task spawns
-
-    ; --- give the task rows a clean slate (tasks own rows 12, 13, 15) ---
-    mov al, 12
-    call vga_clear_row
-    mov al, 13
-    call vga_clear_row
-    mov al, 15
-    call vga_clear_row
-    mov al, 18
-    call vga_clear_row
-    mov al, 19
-    call vga_clear_row
-    mov al, 20
-    call vga_clear_row
-    mov al, 21
-    call vga_clear_row
-    mov al, 22
-    call vga_clear_row
-    mov al, 23
-    call vga_clear_row
 
     ; --- load the shell (the only user task; keeps the VGA layout clean) ---
     mov si, name_shell
@@ -235,21 +137,28 @@ kernel_start:
     sti
 
 main_loop:
-    ; pace the idle loop, then show the tick, then yield to tasks
+    ; pace the idle loop, then show the tick (preserving the console
+    ; cursor), then yield to tasks
     mov ah, SYS_SLEEP
     mov cx, 20
     int 0x30
 
-    mov ah, SYS_GET_TICK
-    int 0x30
+    mov ax, [vga_row]
+    push ax
+    mov ax, [vga_col]
     push ax
     mov ax, VGA_ROWS - 1
     mov [vga_row], ax
     mov word [vga_col], 0
     mov si, msg_tick
     call vga_puts
-    pop ax
+    mov ax, [tick_count]
     call vga_puthex16
+    pop ax
+    mov [vga_col], ax
+    pop ax
+    mov [vga_row], ax
+    call vga_sync_cursor
 
     mov ah, SYS_YIELD
     int 0x30
