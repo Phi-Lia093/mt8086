@@ -1,0 +1,1097 @@
+; ============================================================
+; fd.asm - file descriptor layer (M4e)
+; ============================================================
+; fds 0/1/2 = console (kbd / VGA / VGA), fds 3-7+ = files.
+; The fd table lives in the current task's TCB (TCB_FDTAB) for
+; tasks, or in kernel BSS (fd_kern_tab) for kernel-context tests.
+; Each table entry is 16 bytes (FD_TYPE..FD_PAD in defs.inc).
+;
+; During a call the entry is mirrored into kernel scratch fd_ent
+; (same layout), worked on, and written back - so we never fight
+; over the es segment (table vs. caller buffer).
+;
+; Syscall ABI: handlers receive bx = bp (syscall frame base, frame
+; on SS) and read args from the frame. Error = AX=0xFFFF + CF.
+; ============================================================
+
+; fd_base: out es = fd table segment, di = table offset
+fd_base:
+    cmp word [cur_task], 0xFFFF
+    je .kern
+    push bx
+    mov bx, [cur_task]
+    call tcb_ptr
+    mov di, TCB_FDTAB
+    pop bx
+    ret
+.kern:
+    mov ax, KERNEL_SEG
+    mov es, ax
+    mov di, fd_kern_tab
+    ret
+
+; fd_entry_off: in bx = fd (3..n), es:di = table base
+; out si = absolute entry offset
+fd_entry_off:
+    sub bx, 3
+    shl bx, 1
+    shl bx, 1
+    shl bx, 1
+    shl bx, 1               ; bx = (fd-3)*16
+    mov ax, di
+    add ax, bx
+    mov si, ax
+    ret
+
+; fd_ent_load: copy the table entry at es:si into kernel fd_ent
+fd_ent_load:
+    push ds
+    push ax
+    push si
+    push di
+    push cx
+    mov ax, es
+    mov ds, ax
+    mov ax, KERNEL_SEG
+    mov es, ax
+    mov di, fd_ent
+    mov cx, 8               ; 16 bytes = 8 words
+    rep movsw
+    pop cx
+    pop di
+    pop si
+    pop ax
+    pop ds
+    ret
+
+; fd_ent_store: copy kernel fd_ent into the table entry at es:di
+fd_ent_store:
+    push ds
+    push ax
+    push si
+    push di
+    push cx
+    mov ax, KERNEL_SEG
+    mov ds, ax
+    mov si, fd_ent
+    mov cx, 8
+    rep movsw
+    pop cx
+    pop di
+    pop si
+    pop ax
+    pop ds
+    ret
+
+; fd_sector_lba: compute the LBA of a sector within a cluster.
+; in ax = cluster, dx = sector offset within cluster
+; out fd_sec_lba = lba
+fd_sector_lba:
+    push bx
+    push dx
+    mov bx, ax
+    sub bx, 2
+    mov al, [fat_spc]
+    xor ah, ah
+    mul bx                  ; (cluster-2)*spc
+    add ax, [fat_data_lba]
+    pop dx
+    add ax, dx
+    mov [fd_sec_lba], ax
+    pop bx
+    ret
+
+; fd_walk: walk the cluster chain to a file sector.
+; in ax = sector index within the file ; out ax = cluster,
+; dx = sector offset within that cluster. cf=1 chain too short.
+fd_walk:
+    push cx
+    push bx
+    mov [fd_tmp], ax        ; sector index
+    mov cl, [fat_spc]
+    xor ch, ch
+    xor dx, dx
+    div cx                  ; ax = cluster step, dx = off-in-cluster
+    mov [fd_rem], dx
+    mov bx, [fd_ent+FD_FIRST]
+    test bx, bx
+    jz .fail
+.step:
+    test ax, ax
+    jz .have
+    push ax
+    mov ax, bx
+    call fat_get_entry
+    cmp ax, 0xFFFF
+    je .fail
+    mov bx, ax
+    pop ax
+    dec ax
+    jmp .step
+.have:
+    mov ax, bx
+    mov dx, [fd_rem]
+    clc
+    jmp .done
+.fail:
+    stc
+.done:
+    pop bx
+    pop cx
+    ret
+
+; fd_ensure_sector: make sure the sector at file sector index ax
+; exists (allocating clusters as needed for append writes).
+; in ax = sector index ; out fd_sec_lba set. cf=1 error.
+fd_ensure_sector:
+    push cx
+    push bx
+    mov [fd_tmp], ax
+    test ax, ax
+    jnz .not_first
+    ; sector 0: need the first cluster
+    mov ax, [fd_ent+FD_FIRST]
+    test ax, ax
+    jnz .have_first
+    call fat_alloc_cluster
+    jc .fail
+    mov [fd_ent+FD_FIRST], ax
+    mov [fd_ent+FD_CUR], ax
+    ; update the dir entry's first-cluster field
+    mov ax, [fd_ent+FD_DIRLBA]
+    call fat_read_lba
+    jc .fail
+    mov di, [fd_ent+FD_DIROFF]
+    mov ax, [fd_ent+FD_FIRST]
+    mov [fat_sector_buf+di+26], ax
+    mov ax, [fd_ent+FD_DIRLBA]
+    call fat_write_lba
+    jc .fail
+.have_first:
+    mov ax, [fd_ent+FD_FIRST]
+    xor dx, dx
+    mov [fd_rem], dx
+    call fd_sector_lba
+    clc
+    jmp .done
+.not_first:
+    ; walk to the last existing sector (sector_idx - 1)
+    mov ax, [fd_tmp]
+    dec ax
+    mov cl, [fat_spc]
+    xor ch, ch
+    xor dx, dx
+    div cx                  ; ax = step to last sector, dx = off-in-cluster
+    mov [fd_rem], dx
+    mov bx, [fd_ent+FD_FIRST]
+    test bx, bx
+    jz .fail
+.step:
+    test ax, ax
+    jz .walked
+    push ax
+    mov ax, bx
+    call fat_get_entry
+    cmp ax, 0xFFFF
+    je .fail
+    mov bx, ax
+    pop ax
+    dec ax
+    jmp .step
+.walked:
+    ; bx = cluster of the last sector; next sector is off+1 in it,
+    ; or in a freshly appended cluster if that overflows spc.
+    mov ax, [fd_rem]
+    inc ax
+    mov [fd_rem], ax
+    mov cl, [fat_spc]
+    xor ch, ch
+    cmp ax, cx
+    jb .same_cluster
+    mov ax, bx
+    call fat_append_cluster
+    jc .fail
+    mov bx, ax
+    mov word [fd_rem], 0
+.same_cluster:
+    mov ax, bx
+    mov dx, [fd_rem]
+    call fd_sector_lba
+    clc
+.done:
+    pop bx
+    pop cx
+    ret
+.fail:
+    stc
+    pop bx
+    pop cx
+    ret
+
+; fd_open: open a file by name.
+; in: si = path offset (caller DS), cx = mode, bx = bp.
+;     mode: 0 read, 1 write/truncate (create), 2 append (create), 4 create
+; out: ax = fd (3+), cf=0 ; ax=0xFFFF, cf=1 error
+fd_open:
+    mov [fd_bp], bx
+    mov [fd_mode_in], cx
+    cmp cx, 0
+    je .mode_ok
+    cmp cx, 1
+    je .mode_ok
+    cmp cx, 2
+    je .mode_ok
+    cmp cx, 4
+    je .mode_ok
+    jmp .err
+.mode_ok:
+    ; copy the path from the caller (max 12 chars) into fd_path
+    mov ax, [ss:bx-2]       ; caller ds
+    mov ds, ax
+    mov di, fd_path
+    mov cx, 12
+.cp:
+    mov al, [si]
+    mov [di], al
+    inc si
+    inc di
+    test al, al
+    jz .cpd
+    loop .cp
+    mov byte [di-1], 0
+.cpd:
+    mov ax, KERNEL_SEG
+    mov ds, ax
+    ; find a free fd slot
+    call fd_base
+    mov si, di
+    mov cx, 8
+.find:
+    cmp byte [es:si+FD_TYPE], 0
+    je .fdslot
+    add si, 16
+    loop .find
+    jmp .err
+.fdslot:
+    mov ax, si
+    sub ax, di
+    shr ax, 1
+    shr ax, 1
+    shr ax, 1
+    shr ax, 1               ; ax = (slot offset)/16 = index
+    add ax, 3
+    mov [fd_num], ax
+    ; split the path: find the last '/' (bx = its offset, 0 = none)
+    mov si, fd_path
+    xor bx, bx
+    mov cx, 16
+.scan:
+    mov al, [si]
+    test al, al
+    jz .scanned
+    cmp al, '/'
+    jne .scn
+    mov bx, si
+.scn:
+    inc si
+    loop .scan
+.scanned:
+    ; base parent = cwd
+    cmp word [cur_task], 0xFFFF
+    je .kern_cwd
+    push bx
+    mov bx, [cur_task]
+    call tcb_ptr
+    mov ax, [es:TCB_CWD]
+    pop bx
+    jmp .have_parent
+.kern_cwd:
+    mov ax, [kern_cwd]       ; kernel-context tests use the kernel cwd
+.have_parent:
+    mov [fd_parent_cl], ax
+    test bx, bx
+    jz .name_only
+    ; parent path present: terminate it and resolve it
+    mov byte [bx], 0
+    mov si, fd_path
+    call fat_resolve        ; ds = KERNEL_SEG here
+    jc .err
+    mov [fd_parent_cl], ax
+    mov si, bx
+    inc si                  ; name part
+    jmp .have_name
+.name_only:
+    mov si, fd_path
+.have_name:
+    ; pack the name and look it up in the parent dir
+    call fat_pack_name
+    mov ax, [fd_parent_cl]
+    mov si, fat_name_buf
+    call fat_lookup_entry   ; cf=1 not found; ax=first, cx=size
+    jc .notfound
+.found:
+    mov [fd_ent+FD_FIRST], ax
+    mov [fd_ent+FD_SIZE], cx
+    mov ax, [fat_last_lba]
+    mov [fd_ent+FD_DIRLBA], ax
+    mov ax, [fat_last_off]
+    mov [fd_ent+FD_DIROFF], ax
+    mov cx, [fd_mode_in]
+    cmp cx, 1
+    jne .not_trunc
+    ; mode 1 = write/truncate
+    mov ax, [fd_ent+FD_FIRST]
+    test ax, ax
+    jz .trunc_done
+    call fat_truncate
+    ; zero the dir entry's first-cluster + size fields
+    mov ax, [fd_ent+FD_DIRLBA]
+    call fat_read_lba
+    jc .err
+    mov di, [fd_ent+FD_DIROFF]
+    mov word [fat_sector_buf+di+26], 0
+    mov word [fat_sector_buf+di+28], 0
+    mov ax, [fd_ent+FD_DIRLBA]
+    call fat_write_lba
+    jc .err
+.trunc_done:
+    mov word [fd_ent+FD_FIRST], 0
+    mov word [fd_ent+FD_SIZE], 0
+.not_trunc:
+    mov cx, [fd_mode_in]
+    cmp cx, 2
+    jne .not_append
+    mov ax, [fd_ent+FD_SIZE]
+    mov [fd_ent+FD_POS], ax     ; append: start at end
+    jmp .open_ok
+.not_append:
+    mov word [fd_ent+FD_POS], 0
+    jmp .open_ok
+.notfound:
+    ; create when mode asks for it, else error
+    mov cx, [fd_mode_in]
+    cmp cx, 4
+    je .create
+    cmp cx, 1
+    je .create
+    cmp cx, 2
+    je .create
+    jmp .err
+.create:
+    mov si, fat_name_buf
+    mov ax, [fd_parent_cl]  ; parent dir cluster
+    xor bx, bx              ; first cluster = 0 (alloc on first write)
+    xor dx, dx              ; size = 0
+    mov cl, 0x20            ; archive attr
+    call fat_dir_commit
+    jc .err
+    ; re-find to capture dirlba/diroff
+    mov ax, [fd_parent_cl]
+    mov si, fat_name_buf
+    call fat_lookup_entry
+    jc .err
+    mov [fd_ent+FD_FIRST], ax
+    mov [fd_ent+FD_SIZE], cx
+    mov ax, [fat_last_lba]
+    mov [fd_ent+FD_DIRLBA], ax
+    mov ax, [fat_last_off]
+    mov [fd_ent+FD_DIROFF], ax
+    mov word [fd_ent+FD_POS], 0
+.open_ok:
+    mov byte [fd_ent+FD_TYPE], 1    ; file
+    mov cx, [fd_mode_in]
+    mov byte [fd_ent+FD_MODE], cl
+    mov ax, [fd_ent+FD_FIRST]
+    mov [fd_ent+FD_CUR], ax
+    ; store into the table
+    call fd_base
+    mov bx, [fd_num]
+    call fd_entry_off
+    mov di, si
+    call fd_ent_store
+    mov ax, [fd_num]
+    clc
+    ret
+.err:
+    mov ax, 0xFFFF
+    stc
+    ret
+
+; fd_read: read from a fd.
+; in: ax = fd, cx = buf offset (caller DS), dx = len, bx = bp.
+; out: ax = bytes read (0 = EOF), cf=0 ; ax=0xFFFF, cf=1 error.
+fd_read:
+    mov [fd_bp], bx
+    mov [fd_num], ax
+    mov [fd_buf_off], cx
+    mov [fd_len], dx
+    mov ax, [ss:bx-2]
+    mov [fd_caller_ds], ax
+    mov ax, [fd_num]
+    cmp ax, 0
+    je .kbd
+    cmp ax, 1
+    je .err                  ; cannot read from VGA fds
+    cmp ax, 2
+    je .err
+    cmp ax, 3
+    jb .err
+    cmp ax, 10
+    ja .err
+    ; file read
+    call fd_base
+    mov bx, [fd_num]
+    call fd_entry_off
+    call fd_ent_load
+    cmp byte [fd_ent+FD_TYPE], 1
+    jne .err
+    mov ax, [fd_len]
+    test ax, ax
+    jz .eof
+    mov ax, [fd_ent+FD_POS]
+    cmp ax, [fd_ent+FD_SIZE]
+    jae .eof
+    ; sector index of the current position
+    mov cl, 9
+    shr ax, cl
+    call fd_walk             ; ax = cluster, dx = off-in-cluster
+    jc .err
+    call fd_sector_lba       ; sets fd_sec_lba
+    mov ax, [fd_sec_lba]
+    call fat_read_lba
+    jc .err
+    ; bytes available from this position to the sector end
+    mov si, [fd_ent+FD_POS]
+    and si, 511
+    mov ax, 512
+    sub ax, si
+    cmp ax, [fd_len]
+    jbe .n1
+    mov ax, [fd_len]
+.n1:
+    mov [fd_n], ax
+    ; clamp to EOF
+    mov ax, [fd_ent+FD_SIZE]
+    sub ax, [fd_ent+FD_POS]
+    cmp ax, [fd_n]
+    jae .n_ok
+    mov [fd_n], ax
+.n_ok:
+    mov ax, [fd_n]
+    test ax, ax
+    jz .eof
+    ; copy fat_sector_buf+off -> caller buffer (ds=KERNEL, es=caller)
+    mov ax, [fd_caller_ds]
+    mov es, ax
+    mov di, [fd_buf_off]
+    mov si, [fd_ent+FD_POS]
+    and si, 511
+    add si, fat_sector_buf
+    mov cx, [fd_n]
+    rep movsb
+    ; advance position and store the entry back
+    mov ax, [fd_ent+FD_POS]
+    add ax, [fd_n]
+    mov [fd_ent+FD_POS], ax
+    call fd_base
+    mov bx, [fd_num]
+    call fd_entry_off
+    mov di, si
+    call fd_ent_store
+    mov ax, [fd_n]
+    clc
+    ret
+.kbd:
+    ; fd 0 = keyboard; blocking for tasks, non-blocking for the kernel
+    call kbd_getc
+    cmp ax, 0xFFFF
+    jne .kbd_got
+    cmp word [cur_task], 0xFFFF
+    je .eof                  ; kernel context: no data, return 0
+    mov bx, [cur_task]
+    call tcb_ptr
+    mov byte [es:TCB_STATE], TCB_STATE_KBD
+    mov bx, [fd_bp]
+    mov word [ss:bx-16], 0xFFFF   ; task wakes with AX=0xFFFF, retries
+    call sched_save_frame
+    call sched_switch
+    ; never returns here for a task
+.kbd_got:
+    mov bx, ax               ; saved char
+    mov ax, [fd_caller_ds]
+    mov es, ax
+    mov di, [fd_buf_off]
+    mov [es:di], bl
+    mov ax, 1
+    clc
+    ret
+.eof:
+    xor ax, ax
+    clc
+    ret
+.err:
+    mov ax, 0xFFFF
+    stc
+    ret
+
+; fd_write: write to a fd.
+; in: ax = fd, cx = buf offset (caller DS), dx = len, bx = bp.
+; out: ax = bytes written, cf=0 ; ax=0xFFFF, cf=1 error.
+fd_write:
+    mov [fd_bp], bx
+    mov [fd_num], ax
+    mov [fd_buf_off], cx
+    mov [fd_len], dx
+    mov ax, [ss:bx-2]
+    mov [fd_caller_ds], ax
+    mov ax, [fd_num]
+    cmp ax, 0
+    je .err                  ; cannot write to stdin
+    cmp ax, 1
+    je .console
+    cmp ax, 2
+    je .console
+    cmp ax, 3
+    jb .err
+    cmp ax, 10
+    ja .err
+    call fd_base
+    mov bx, [fd_num]
+    call fd_entry_off
+    call fd_ent_load
+    cmp byte [fd_ent+FD_TYPE], 1
+    jne .err
+    cmp byte [fd_ent+FD_MODE], 0
+    je .err                  ; read-only fd
+    jmp fd_file_write
+.console:
+    mov si, [fd_buf_off]
+    mov ds, [fd_caller_ds]
+    mov cx, [fd_len]
+    call vga_write_cx
+    mov ax, KERNEL_SEG
+    mov ds, ax
+    mov ax, [fd_len]
+    clc
+    ret
+.err:
+    mov ax, 0xFFFF
+    stc
+    ret
+
+; fd_file_write: append/in-place write loop using the scratch entry.
+fd_file_write:
+    mov word [fd_ret], 0
+.loop:
+    mov ax, [fd_len]
+    test ax, ax
+    jz .done
+    mov ax, [fd_ent+FD_POS]
+    cmp ax, [fd_ent+FD_SIZE]
+    jae .append
+    ; in-place: sector exists, walk to it and read (RMW)
+    mov cl, 9
+    shr ax, cl               ; sector index
+    call fd_walk
+    jc .err
+    call fd_sector_lba
+    mov ax, [fd_sec_lba]
+    call fat_read_lba
+    jc .err
+    jmp .have
+.append:
+    ; appending: ensure the sector exists (may allocate clusters)
+    mov ax, [fd_ent+FD_POS]
+    mov cl, 9
+    shr ax, cl               ; sector index
+    call fd_ensure_sector
+    jc .err
+    ; mid-sector append -> read the existing partial sector for RMW
+    mov ax, [fd_ent+FD_POS]
+    and ax, 511
+    jz .have
+    mov ax, [fd_sec_lba]
+    call fat_read_lba
+    jc .err
+.have:
+    ; off in sector, n = min(len, 512 - off)
+    mov ax, [fd_ent+FD_POS]
+    and ax, 511
+    mov si, ax
+    mov ax, 512
+    sub ax, si
+    cmp ax, [fd_len]
+    jbe .n1
+    mov ax, [fd_len]
+.n1:
+    mov [fd_n], ax
+    ; grow size if this extends the file
+    mov ax, [fd_ent+FD_POS]
+    add ax, [fd_n]
+    cmp ax, [fd_ent+FD_SIZE]
+    jbe .sz_ok
+    mov [fd_ent+FD_SIZE], ax
+.sz_ok:
+    ; copy caller buf -> fat_sector_buf+off (ds=caller, es=KERNEL)
+    mov ax, [fd_caller_ds]
+    mov ds, ax
+    mov si, [fd_buf_off]
+    mov ax, KERNEL_SEG
+    mov es, ax
+    mov di, [fd_ent+FD_POS]
+    and di, 511
+    add di, fat_sector_buf
+    mov cx, [fd_n]
+    rep movsb
+    mov ax, KERNEL_SEG
+    mov ds, ax
+    ; write the sector back
+    mov ax, [fd_sec_lba]
+    call fat_write_lba
+    jc .err
+    ; advance position, buffer, remaining length, total
+    mov ax, [fd_ent+FD_POS]
+    add ax, [fd_n]
+    mov [fd_ent+FD_POS], ax
+    mov ax, [fd_buf_off]
+    add ax, [fd_n]
+    mov [fd_buf_off], ax
+    mov ax, [fd_len]
+    sub ax, [fd_n]
+    mov [fd_len], ax
+    mov ax, [fd_ret]
+    add ax, [fd_n]
+    mov [fd_ret], ax
+    ; sync the dir entry size after each sector
+    mov ax, [fd_ent+FD_DIRLBA]
+    mov di, [fd_ent+FD_DIROFF]
+    mov cx, [fd_ent+FD_SIZE]
+    call fat_update_size
+    jc .err
+    jmp .loop
+.done:
+    call fd_base
+    mov bx, [fd_num]
+    call fd_entry_off
+    mov di, si
+    call fd_ent_store
+    mov ax, [fd_ret]
+    clc
+    ret
+.err:
+    call fd_base
+    mov bx, [fd_num]
+    call fd_entry_off
+    mov di, si
+    call fd_ent_store
+    mov ax, 0xFFFF
+    stc
+    ret
+
+; fd_close: in ax = fd, bx = bp. out ax = 0.
+fd_close:
+    mov [fd_bp], bx
+    mov [fd_num], ax
+    cmp ax, 3
+    jb .ok                   ; console fds: no-op
+    cmp ax, 10
+    ja .err
+    call fd_base
+    mov bx, [fd_num]
+    call fd_entry_off
+    mov cx, 8
+    xor ax, ax
+.clr:
+    mov [es:si], ax
+    add si, 2
+    loop .clr
+.ok:
+    xor ax, ax
+    clc
+    ret
+.err:
+    mov ax, 0xFFFF
+    stc
+    ret
+
+; fd_lseek: in ax = fd, cx = offset, bx = bp. out ax = new pos.
+fd_lseek:
+    mov [fd_bp], bx
+    mov [fd_num], ax
+    mov [fd_off], cx
+    cmp ax, 0
+    je .err
+    cmp ax, 1
+    je .err
+    cmp ax, 2
+    je .err
+    cmp ax, 3
+    jb .err
+    cmp ax, 10
+    ja .err
+    call fd_base
+    mov bx, [fd_num]
+    call fd_entry_off
+    call fd_ent_load
+    cmp byte [fd_ent+FD_TYPE], 1
+    jne .err
+    mov ax, [fd_off]
+    mov [fd_ent+FD_POS], ax
+    call fd_base
+    mov bx, [fd_num]
+    call fd_entry_off
+    mov di, si
+    call fd_ent_store
+    mov ax, [fd_off]
+    clc
+    ret
+.err:
+    mov ax, 0xFFFF
+    stc
+    ret
+
+; fd_dup: in ax = fd, bx = bp. out ax = new fd.
+; Copies the descriptor (independent copy, same current offset).
+fd_dup:
+    mov [fd_bp], bx
+    mov [fd_num], ax
+    cmp ax, 3
+    jb .err
+    cmp ax, 10
+    ja .err
+    call fd_base
+    ; find a free slot
+    mov si, di
+    mov cx, 8
+.find:
+    cmp byte [es:si+FD_TYPE], 0
+    je .found
+    add si, 16
+    loop .find
+    jmp .err
+.found:
+    mov ax, si
+    sub ax, di
+    shr ax, 1
+    shr ax, 1
+    shr ax, 1
+    shr ax, 1
+    add ax, 3
+    mov [fd_dup_new], ax
+    ; load the source entry, store into the new slot
+    mov bx, [fd_num]
+    call fd_entry_off
+    call fd_ent_load
+    mov bx, [fd_dup_new]
+    call fd_entry_off
+    mov di, si
+    call fd_ent_store
+    mov ax, [fd_dup_new]
+    clc
+    ret
+.err:
+    mov ax, 0xFFFF
+    stc
+    ret
+
+; fd_selftest: exercise the fd layer (M4e demo).
+; pre-clean -> create -> write (multi-cluster) -> close -> open read ->
+; verify -> lseek -> re-read -> dup/close/read -> delete. Clean volume.
+fd_selftest:
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    push bp
+    mov bp, sp
+    ; build a fake syscall frame: [bp-2]=ds=KERNEL_SEG ... (8 words below bp)
+    mov ax, KERNEL_SEG
+    push ax                 ; [bp-2] caller ds
+    push ax                 ; [bp-4] es
+    push ax                 ; [bp-6] di
+    push ax                 ; [bp-8] si
+    push ax                 ; [bp-10] dx
+    push ax                 ; [bp-12] cx
+    push ax                 ; [bp-14] bx
+    push ax                 ; [bp-16] ax
+
+    ; pre-clean NEW.DAT if a previous run left it behind
+    mov si, name_newdat
+    call fat_pack_name
+    mov si, fat_name_buf
+    call fat_find_entry
+    jc .preclean_done
+    mov [fd_ws_cl], ax
+    mov ax, [fat_last_lba]
+    mov [fd_ws_dirlba], ax
+    mov ax, [fat_last_off]
+    mov [fd_ws_diroff], ax
+    mov ax, [fd_ws_dirlba]
+    call fat_read_lba
+    jc .preclean_done
+    mov si, [fd_ws_diroff]
+    mov byte [fat_sector_buf+si], 0xE5
+    mov ax, [fd_ws_dirlba]
+    call fat_write_lba
+    jc .preclean_done
+    mov ax, [fd_ws_cl]
+    call fat_truncate
+.preclean_done:
+
+    ; header at row 9
+    mov ax, 9
+    mov [vga_row], ax
+    mov word [vga_col], 0
+    mov si, msg_fd_head
+    call vga_puts
+
+    ; fill fd_test_buf with a pattern
+    mov di, fd_test_buf
+    xor al, al
+    mov cx, fd_test_len
+.pat:
+    mov [di], al
+    inc di
+    inc al
+    loop .pat
+
+    ; open("NEW.DAT", mode=4 create)
+    mov si, name_newdat
+    mov cx, 4
+    mov bx, bp
+    call fd_open
+    jc .fail
+    mov [fd_fd], ax
+    cmp ax, 3
+    jb .fail
+
+    ; write(fd, hello_buf, len) -> 16
+    mov ax, [fd_fd]
+    mov cx, fd_hello_buf
+    mov dx, fd_hello_len
+    mov bx, bp
+    call fd_write
+    jc .fail
+    cmp ax, fd_hello_len
+    jne .fail
+
+    ; write(fd, test_buf, 600) -> 600 (forces a 2nd cluster)
+    mov ax, [fd_fd]
+    mov cx, fd_test_buf
+    mov dx, fd_test_len
+    mov bx, bp
+    call fd_write
+    jc .fail
+    cmp ax, fd_test_len
+    jne .fail
+
+    ; close(fd)
+    mov ax, [fd_fd]
+    mov bx, bp
+    call fd_close
+    jc .fail
+
+    ; open("NEW.DAT", mode=0 read)
+    mov si, name_newdat
+    mov cx, 0
+    mov bx, bp
+    call fd_open
+    jc .fail
+    mov [fd_fd], ax
+
+    ; read(fd, read_buf, 512) -> 512 ; then read(fd, read_buf+512, 512) -> 104
+    mov ax, [fd_fd]
+    mov cx, fd_read_buf
+    mov dx, 512
+    mov bx, bp
+    call fd_read
+    jc .fail
+    cmp ax, 512
+    jne .fail
+    mov ax, [fd_fd]
+    mov cx, fd_read_buf
+    add cx, 512
+    mov dx, 512
+    mov bx, bp
+    call fd_read
+    jc .fail
+    cmp ax, fd_total - 512
+    jne .fail
+
+    ; verify: read_buf[0..hello) == hello, read_buf[hello..) == pattern
+    mov si, fd_hello_buf
+    mov di, fd_read_buf
+    mov cx, fd_hello_len
+    call fd_cmp
+    jc .fail
+    mov si, fd_test_buf
+    mov di, fd_read_buf
+    add di, fd_hello_len
+    mov cx, fd_test_len
+    call fd_cmp
+    jc .fail
+
+    ; lseek(fd, 0) -> 0
+    mov ax, [fd_fd]
+    mov cx, 0
+    mov bx, bp
+    call fd_lseek
+    jc .fail
+    test ax, ax
+    jnz .fail
+
+    ; read(fd, read_buf, hello_len) -> hello again
+    mov ax, [fd_fd]
+    mov cx, fd_read_buf
+    mov dx, fd_hello_len
+    mov bx, bp
+    call fd_read
+    jc .fail
+    cmp ax, fd_hello_len
+    jne .fail
+    mov si, fd_hello_buf
+    mov di, fd_read_buf
+    mov cx, fd_hello_len
+    call fd_cmp
+    jc .fail
+
+    ; dup(fd) -> fd2 ; close(fd) ; read(fd2, 16) continues at pos 16
+    mov ax, [fd_fd]
+    mov bx, bp
+    call fd_dup
+    jc .fail
+    mov [fd_fd2], ax
+    mov ax, [fd_fd]
+    mov bx, bp
+    call fd_close
+    jc .fail
+    mov ax, [fd_fd2]
+    mov cx, fd_read_buf
+    mov dx, 16
+    mov bx, bp
+    call fd_read
+    jc .fail
+    cmp ax, 16
+    jne .fail
+    mov si, fd_test_buf
+    mov di, fd_read_buf
+    mov cx, 16
+    call fd_cmp
+    jc .fail
+    mov ax, [fd_fd2]
+    mov bx, bp
+    call fd_close
+    jc .fail
+
+    ; delete NEW.DAT (volume left clean)
+    mov si, name_newdat
+    call fat_pack_name
+    mov si, fat_name_buf
+    call fat_find_entry
+    jc .delete_done
+    mov [fd_ws_cl], ax
+    mov ax, [fat_last_lba]
+    mov [fd_ws_dirlba], ax
+    mov ax, [fat_last_off]
+    mov [fd_ws_diroff], ax
+    mov ax, [fd_ws_dirlba]
+    call fat_read_lba
+    jc .delete_done
+    mov si, [fd_ws_diroff]
+    mov byte [fat_sector_buf+si], 0xE5
+    mov ax, [fd_ws_dirlba]
+    call fat_write_lba
+    jc .delete_done
+    mov ax, [fd_ws_cl]
+    call fat_truncate
+.delete_done:
+
+    mov ax, 10
+    mov [vga_row], ax
+    mov word [vga_col], 0
+    mov si, msg_fd_ok
+    call vga_puts
+    jmp .done
+.fail:
+    mov ax, 10
+    mov [vga_row], ax
+    mov word [vga_col], 0
+    mov si, msg_fd_fail
+    call vga_puts
+.done:
+    add sp, 16
+    pop bp
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; fd_cmp: compare two kernel buffers (both KERNEL_SEG).
+; in ds:si, es:di, cx bytes. out cf=0 equal.
+fd_cmp:
+    push ds
+    push es
+    push si
+    push di
+    push cx
+    mov ax, KERNEL_SEG
+    mov ds, ax
+    mov es, ax
+    repe cmpsb
+    jne .diff
+    pop cx
+    pop di
+    pop si
+    pop es
+    pop ds
+    clc
+    ret
+.diff:
+    pop cx
+    pop di
+    pop si
+    pop es
+    pop ds
+    stc
+    ret
+
+; ---- fd data ----
+fd_kern_tab times 8*16 db 0        ; kernel-context fd table (selftest)
+fd_ent      times 16 db 0          ; scratch mirror of a table entry
+fd_bp        dw 0
+fd_num       dw 0
+fd_mode_in   dw 0
+fd_buf_off   dw 0
+fd_caller_ds dw 0
+fd_len       dw 0
+fd_n         dw 0
+fd_ret       dw 0
+fd_off       dw 0
+fd_dup_new   dw 0
+fd_tmp       dw 0
+fd_rem       dw 0
+fd_sec_lba   dw 0
+fd_path      times 16 db 0
+fd_fd        dw 0
+fd_fd2       dw 0
+fd_ws_cl     dw 0
+fd_ws_dirlba dw 0
+fd_ws_diroff dw 0
+fd_parent_cl dw 0
+
+fd_hello_buf db 'Hello, mt8086!', 13, 10
+fd_hello_len equ $ - fd_hello_buf
+fd_test_buf  times 600 db 0
+fd_test_len  equ 600
+fd_read_buf  times 700 db 0
+fd_total     equ fd_hello_len + fd_test_len
+
+name_newdat  db 'NEW.DAT', 0
+msg_fd_head  db 'FD: create/write/read/lseek/dup', 13, 10, 0
+msg_fd_ok    db 'FD: selftest OK', 13, 10, 0
+msg_fd_fail  db 'FD: selftest FAIL', 13, 10, 0

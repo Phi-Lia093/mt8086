@@ -47,6 +47,44 @@ syscall_isr:
     je .goto_xy
     cmp ah, SYS_GETC
     je .getc
+    cmp ah, SYS_FORK
+    je .fork
+    cmp ah, SYS_EXEC
+    je .exec
+    cmp ah, SYS_WAITPID
+    je .waitpid
+    cmp ah, SYS_GETPID
+    je .getpid
+    cmp ah, SYS_GETPPID
+    je .getppid
+    cmp ah, SYS_OPEN
+    je .open
+    cmp ah, SYS_READ
+    je .read
+    cmp ah, SYS_FDWRITE
+    je .fwrite
+    cmp ah, SYS_CLOSE
+    je .close
+    cmp ah, SYS_LSEEK
+    je .lseek
+    cmp ah, SYS_MKDIR
+    je .mkdir
+    cmp ah, SYS_CHDIR
+    je .chdir
+    cmp ah, SYS_RENAME
+    je .rename
+    cmp ah, SYS_DUP
+    je .dup
+    cmp ah, SYS_READDIR
+    je .readdir
+    cmp ah, SYS_BRK
+    je .brk
+    cmp ah, SYS_CLEAR_ROW
+    je .clear_row
+    cmp ah, SYS_TIME
+    je .time
+    cmp ah, SYS_UNAME
+    je .uname
     jmp .done
 
 .goto_xy:
@@ -61,24 +99,11 @@ syscall_isr:
     jmp .done
 
 .getc:
-    ; Blocking read: AX = next buffered char, or 0xFFFF if none.
-    ; Tasks block (TCB_STATE_KBD) and are woken by kbd_isr; the
-    ; kernel context gets a non-blocking 0xFFFF.
+    ; Non-blocking read: AX = next buffered char, or 0xFFFF if none.
+    ; (The shell task spins on getc + yield; blocking-getc wakeups
+    ;  were racy under IRQ1. Keeping this simple and deterministic.)
     call kbd_getc
-    cmp ax, 0xFFFF
-    jne .getc_done
-    cmp word [cur_task], 0xFFFF
-    je .getc_done
-    mov word [bp-16], 0xFFFF   ; task resumes with 0xFFFF, loops on getc
-    mov bx, [cur_task]
-    call tcb_ptr
-    mov byte [si+TCB_STATE], TCB_STATE_KBD
-    mov bx, bp
-    call sched_save_frame
-    call sched_switch          ; woken task resumes after its int 0x30
-    ; never returns here for tasks; kernel path exits above
-.getc_done:
-    mov [bp-16], ax            ; return value in AX
+    mov [bp-16], ax
     jmp .done
 
 .get_tick:
@@ -119,13 +144,134 @@ syscall_isr:
     jmp .done
 
 .exit:
-    ; terminate the current task
+    ; terminate the current task; AX = status
+    mov ax, [bp-16]
     mov bx, bp
-    call sched_exit
+    call proc_exit
 .exit_loop:                   ; kernel-only fallback
     sti
     hlt
     jmp .exit_loop
+
+; ---- process control (M4c) ----
+.getpid:
+    call proc_getpid
+    jmp .done_ret
+.getppid:
+    call proc_getppid
+    jmp .done_ret
+.time:
+    call proc_time
+    jmp .done_ret
+.uname:
+    mov cx, [bp-12]          ; dest offset (caller DS)
+    mov bx, bp
+    call proc_uname
+    jmp .done_ret
+.fork:
+    mov bx, bp
+    call proc_fork
+    jmp .done_ret
+.exec:
+    mov si, [bp-8]           ; path offset (caller DS)
+    mov bx, bp
+    call proc_exec
+    jmp .done_ret            ; only on failure (success never returns)
+.waitpid:
+    mov ax, [bp-14]          ; want_pid in BX (0 = any child)
+    mov cx, [bp-12]          ; &status in CX (0 = none)
+    mov bx, bp
+    call proc_waitpid
+    jmp .done_ret
+
+; ---- fd layer (M4e) ----
+.open:
+    mov si, [bp-8]           ; path offset (caller DS)
+    mov cx, [bp-12]          ; mode
+    mov bx, bp
+    call fd_open
+    jmp .done_ret
+.read:
+    mov ax, [bp-14]          ; fd
+    mov cx, [bp-12]          ; buf offset
+    mov dx, [bp-10]          ; len
+    mov bx, bp
+    call fd_read
+    jmp .done_ret
+.fwrite:
+    mov ax, [bp-14]          ; fd
+    mov cx, [bp-12]          ; buf offset
+    mov dx, [bp-10]          ; len
+    mov bx, bp
+    call fd_write
+    jmp .done_ret
+.close:
+    mov ax, [bp-14]          ; fd
+    mov bx, bp
+    call fd_close
+    jmp .done_ret
+.lseek:
+    mov ax, [bp-14]          ; fd
+    mov cx, [bp-12]          ; offset
+    mov bx, bp
+    call fd_lseek
+    jmp .done_ret
+.mkdir:
+    mov si, [bp-8]           ; path offset (caller DS)
+    mov bx, bp
+    call dir_mkdir
+    jmp .done_ret
+.chdir:
+    mov si, [bp-8]           ; path offset (caller DS)
+    mov bx, bp
+    call dir_chdir
+    jmp .done_ret
+.rename:
+    mov si, [bp-8]           ; old path offset (caller DS)
+    mov cx, [bp-12]          ; new name offset (caller DS)
+    mov bx, bp
+    call dir_rename
+    jmp .done_ret
+.readdir:
+    ; SYS_READDIR: BX = entry index, CX = buffer offset (caller DS)
+    ; out AX = 0 ok (name copied), 1 end, 0xFFFF error
+    mov ax, [bp-14]          ; BX (index)
+    mov cx, [bp-12]          ; CX (buffer offset)
+    mov bx, bp
+    call dir_readdir
+    jmp .done_ret
+.brk:
+    ; SYS_BRK: report the current task's pages
+    mov ax, [cur_task]
+    cmp ax, 0xFFFF
+    je .brk_kern
+    push bx
+    mov bx, ax
+    call tcb_ptr
+    mov ax, [es:TCB_PAGES]
+    pop bx
+    jmp .done_ret
+.brk_kern:
+    mov ax, 0xFFFF
+    jmp .done_ret
+.clear_row:
+    ; SYS_CLEAR_ROW: AL = row
+    mov ax, [bp-16]
+    xor ah, ah
+    call vga_clear_row
+    xor ax, ax
+    jmp .done_ret
+.dup:
+    mov ax, [bp-14]          ; fd
+    mov bx, bp
+    call fd_dup
+    jmp .done_ret
+
+.done_ret:
+    mov [bp-16], ax
+    jnc .done
+    or byte [bp+6], 1        ; propagate CF into the iret flags word
+    jmp .done
 
 .done:
     pop ax

@@ -58,10 +58,12 @@ kbd_isr:
     mov cx, N_TASKS
     xor bx, bx
 .wake_loop:
+    call task_slot_free
+    jz .wake_next        ; free slot -> skip
     call tcb_ptr
-    cmp byte [si+TCB_STATE], TCB_STATE_KBD
+    cmp byte [es:TCB_STATE], TCB_STATE_KBD
     jne .wake_next
-    mov byte [si+TCB_STATE], 1
+    mov byte [es:TCB_STATE], 1
 .wake_next:
     inc bx
     loop .wake_loop

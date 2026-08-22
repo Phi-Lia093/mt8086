@@ -262,10 +262,24 @@ def fat16():
     task = com_task1()
     task2 = com_task2()
     task3 = com_task3()
+    files = {b"HELLO.TXT": hello, b"TASK1.COM": task,
+             b"TASK2.COM": task2, b"TASK3.COM": task3}
+    # TASK4.COM is assembled by the Makefile (tools/task4.asm -> task4.bin)
+    try:
+        task4 = open("task4.bin", "rb").read()
+    except OSError:
+        task4 = b""
+    if task4:
+        files[b"TASK4.COM"] = task4
+    # SHELL.COM is assembled by the Makefile (tools/task5.asm -> task5.bin)
+    try:
+        shell = open("task5.bin", "rb").read()
+    except OSError:
+        shell = b""
+    if shell:
+        files[b"SHELL.COM"] = shell
     build_image("fat16.img", total, root_entries, fat_size, spc, 0xF8,
-                b"MT8086FAT16", False, 0x80,
-                {b"HELLO.TXT": hello, b"TASK1.COM": task,
-                 b"TASK2.COM": task2, b"TASK3.COM": task3})
+                b"MT8086FAT16", False, 0x80, files)
 
 
 def floppy():

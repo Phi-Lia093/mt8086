@@ -64,12 +64,47 @@ FAT_DEV_ATA2 equ 2            ; secondary master
 FAT_DEV_ATA3 equ 3            ; secondary slave
 FAT_DEV_FDD  equ 4            ; floppy drive A:
 
-; ---- multitasking ----
-N_TASKS       equ 8           ; max task slots
-TASK_BASE_SEG equ 0x2000      ; slot k -> segment TASK_BASE_SEG + k*0x1000
+; ---- multitasking / TCB-in-process ----
+; The kernel reserves all of 0x00000..0x0FFFF (16 pages) for itself
+; and future kmods. User space starts at 0x10000 (PMM_USER_START).
+; Each task owns a contiguous page run inside one 64KB window:
+;   seg:0x000   TCB (0x100 bytes) + fd table    [kernel uses task's own memory]
+;   seg:0x100   .COM entry (TASK_ENTRY)
+;   seg:0x100+  code + data
+;   top-24      fake context-switch frame; stack grows down from top
+; The kernel keeps ONLY: task_list[] (TCB segments), cur_task, next_pid.
+N_TASKS    equ 16          ; max concurrent tasks
+TASK_ENTRY equ 0x0100      ; .COM entry offset (TCB occupies 0x000..0x0FF)
+TCB_SIZE   equ 0x0100      ; TCB + fd table fit in the task's first 256 bytes
+
+; TCB field offsets (task segment : +offset)
+TCB_STATE  equ 0x00        ; db 0 free, 1 ready, 2 sleep, 3 zombie, 4 kbd, 5 wait
+TCB_SS     equ 0x02        ; dw saved stack segment
+TCB_SP     equ 0x04        ; dw saved stack pointer
+TCB_WAKE   equ 0x06        ; dw wake tick
+TCB_SEG    equ 0x08        ; dw task segment
+TCB_PID    equ 0x0A        ; dw
+TCB_PPID   equ 0x0C        ; dw parent pid
+TCB_STATUS equ 0x0E        ; dw exit status
+TCB_CWD    equ 0x10        ; dw current dir cluster (0 = root)
+TCB_PAGES  equ 0x12        ; dw pages in this task's run
+TCB_WAIT   equ 0x14        ; dw pid being waited for (0 = any child)
+TCB_FDTAB  equ 0x20        ; fd table: 8 entries x 16B = 0x80 bytes
+
+; fd table entry (16 bytes each)
+FD_TYPE    equ 0           ; db 0 free, 1 file, 2 console
+FD_MODE    equ 1           ; db
+FD_FIRST   equ 2           ; dw first cluster
+FD_CUR     equ 4           ; dw current cluster
+FD_POS     equ 6           ; dw file offset
+FD_SIZE    equ 8           ; dw file size
+FD_DIRLBA  equ 10          ; dw dir sector LBA (for size updates)
+FD_DIROFF  equ 12          ; dw dir entry offset
+FD_PAD     equ 14          ; dw
 
 ; TCB states
-TCB_STATE_KBD equ 4           ; blocked waiting for a keyboard key
+TCB_STATE_KBD  equ 4           ; blocked waiting for a keyboard key
+TCB_STATE_WAIT equ 5           ; blocked in waitpid
 
 ; ---- keyboard (8042 / PS/2) ----
 KBD_DATA     equ 0x60
@@ -86,3 +121,28 @@ SYS_YIELD      equ 5             ; no-op until scheduler exists
 SYS_GET_TICK   equ 6             ; returns AX = tick counter
 SYS_GOTO_XY    equ 7             ; AL = row, CL = col (VGA cursor)
 SYS_GETC       equ 8             ; returns AX = char or 0xFFFF if none
+
+; ---- process-control syscalls (M4c) ----
+SYS_FORK       equ 9             ; no args. parent: AX=child pid; child: AX=0
+SYS_EXEC       equ 10            ; SI = path offset (caller DS). never returns ok
+SYS_WAITPID    equ 11            ; BX=pid (0=any), CX=&status (0=none) -> AX=child pid
+SYS_GETPID     equ 12            ; AX = pid
+SYS_GETPPID    equ 13            ; AX = parent pid
+SYS_TIME       equ 23            ; AX = seconds since boot (tick/100)
+SYS_UNAME      equ 24            ; CX = dest offset (caller DS); writes "mt8086 vX.Y\0"
+
+; ---- fd layer syscalls (M4e) ----
+SYS_OPEN       equ 14            ; SI=path offset (caller DS), CX=mode:
+                                 ;   0 read, 1 write/truncate, 2 append, 4 create
+                                 ;   -> AX = fd (3+), 0xFFFF+CF error
+SYS_READ       equ 15            ; BX=fd, CX=buf offset, DX=len -> AX = bytes read
+SYS_FDWRITE    equ 16            ; BX=fd, CX=buf offset, DX=len -> AX = bytes written
+SYS_CLOSE      equ 17            ; BX=fd -> AX = 0
+SYS_LSEEK      equ 18            ; BX=fd, CX=offset -> AX = new position
+SYS_MKDIR      equ 19            ; SI=path offset (caller DS) -> AX=0 ok, 0xFFFF+CF
+SYS_CHDIR      equ 20            ; SI=path offset (caller DS) -> AX=0 ok, 0xFFFF+CF
+SYS_RENAME     equ 21            ; SI=old path, CX=new name (caller DS) -> AX=0 ok
+SYS_DUP        equ 22            ; BX=fd -> AX = new fd
+SYS_READDIR    equ 25            ; BX=index, CX=buf offset (caller DS) -> AX=0 ok/1 end/0xFFFF err
+SYS_BRK        equ 26            ; no args -> AX = current pages (brk foundation)
+SYS_CLEAR_ROW  equ 27            ; AL = row -> clear it

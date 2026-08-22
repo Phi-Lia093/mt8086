@@ -255,6 +255,147 @@ ata_read_lba28:
     popf
     ret
 
+; ata_write_lba28: write sectors (PIO)
+; in: al=count(1-255), bx=base port, cx=LBA[15:0], dl=LBA[23:16],
+;     dh=0xE0|drive<<4|LBA[27:24], ds:si = src
+; out: cf=0 ok, cf=1 error (after retries)
+ata_write_lba28:
+    pushf
+    cli
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+
+    mov [ata_port], bx
+    mov [ata_lba], cx
+    mov [ata_lbam], dl
+    mov [ata_drvb], dh
+    mov [ata_count], al
+    mov [ata_buf], si
+
+    mov di, 3               ; retries (di is free here; si = src pointer)
+.retry:
+    mov al, [ata_count]
+    mov [ata_rem], al
+    mov si, [ata_buf]
+    mov bx, [ata_port]
+    mov cx, [ata_lba]
+    mov dl, [ata_lbam]
+    mov dh, [ata_drvb]
+
+    ; 1. select drive (capture dh FIRST - mov dx,bx clobbers dh)
+    mov al, dh
+    mov dx, bx
+    add dx, 6
+    out dx, al
+
+    ; 2. wait not busy
+    mov dx, bx
+    add dx, 7
+    mov cx, 0xFFFF
+.wb:
+    in al, dx
+    test al, 0x80
+    jz .nb
+    loop .wb
+    jmp .fail
+.nb:
+    ; restore LBA low
+    mov cx, [ata_lba]
+    ; 3. features = 0
+    mov dx, bx
+    inc dx
+    xor al, al
+    out dx, al
+    ; 4. sector count
+    inc dx
+    mov al, [ata_count]
+    out dx, al
+    ; 5-7. LBA registers
+    inc dx
+    mov al, cl
+    out dx, al
+    inc dx
+    mov al, ch
+    out dx, al
+    inc dx
+    mov al, [ata_lbam]
+    out dx, al
+    ; 8. command (skip 0x1F6 drive reg, already selected)
+    inc dx
+    inc dx
+    mov al, ATA_CMD_WRITE
+    out dx, al
+
+    ; ---- data phase: rem sectors of 256 words each ----
+.sector:
+    mov dx, bx
+    add dx, 7
+    mov cx, 0xFFFF
+.drq_wait:
+    in al, dx
+    test al, 0x80
+    jnz .drq_wait
+    test al, 0x01           ; ERR
+    jnz .fail
+    test al, 0x08           ; DRQ (ready to accept data)
+    jnz .have_drq
+    loop .drq_wait
+    jmp .fail
+.have_drq:
+    mov dx, bx
+    mov cx, 256
+.pio:
+    lodsw
+    out dx, ax
+    loop .pio
+    mov ax, [ata_buf]
+    add ax, 256
+    mov [ata_buf], ax
+    mov si, ax
+    dec byte [ata_rem]
+    jnz .sector
+
+    ; all sectors written: wait for completion, then check ERR
+    mov dx, bx
+    add dx, 7
+    mov cx, 0xFFFF
+.fin:
+    in al, dx
+    test al, 0x80
+    jnz .fin
+    test al, 0x01
+    jnz .fail
+    clc
+    jmp .done
+.fail:
+    ; software reset, then retry
+    mov dx, bx
+    add dx, 0x206
+    mov al, 0x06
+    out dx, al
+    mov cx, 0xFFFF
+.r1:
+    loop .r1
+    mov al, 0x0E
+    out dx, al
+    mov cx, 0xFFFF
+.r2:
+    loop .r2
+    dec di
+    jnz .retry
+    stc
+.done:
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    popf
+    ret
+
 ; ---- BSS scratch ----
 ata_drive_mask db 0
 ata_cap        dw 0

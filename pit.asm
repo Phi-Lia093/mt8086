@@ -51,13 +51,15 @@ pit_isr:
     mov cx, N_TASKS
     xor bx, bx
 .wake_loop:
+    call task_slot_free
+    jz .wake_next        ; free slot -> skip
     call tcb_ptr
-    cmp byte [si+TCB_STATE], 2
+    cmp byte [es:TCB_STATE], 2
     jne .wake_next
     mov ax, [tick_count]
-    cmp [si+TCB_WAKE], ax
+    cmp [es:TCB_WAKE], ax
     ja .wake_next
-    mov byte [si+TCB_STATE], 1
+    mov byte [es:TCB_STATE], 1
 .wake_next:
     inc bx
     loop .wake_loop

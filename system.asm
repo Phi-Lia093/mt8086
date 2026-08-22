@@ -20,10 +20,14 @@ entry:
 %include "vga.asm"
 %include "syscall.asm"
 %include "sched.asm"
+%include "proc.asm"
 %include "kbd.asm"
 %include "disk.asm"
 %include "floppy.asm"
 %include "fat16.asm"
+%include "fd.asm"
+%include "dir.asm"
+%include "shell.asm"
 
 ; ============================================================
 kernel_start:
@@ -177,6 +181,16 @@ kernel_start:
     mov si, msg_crlf
     call vga_puts
 
+    ; --- FAT write core selftest (M4d) ---
+    call fat_write_selftest
+
+    ; --- fd layer selftest (M4e) ---
+    call fd_selftest
+
+    ; --- dir selftest (M4f) ---
+    call dir_selftest
+    mov word [kern_cwd], 0      ; reset the kernel cwd for task spawns
+
     ; --- give the task rows a clean slate (tasks own rows 12, 13, 15) ---
     mov al, 12
     call vga_clear_row
@@ -184,73 +198,39 @@ kernel_start:
     call vga_clear_row
     mov al, 15
     call vga_clear_row
-
-    ; --- load user tasks from the FAT volume and spawn them ---
-    mov si, name_task1
-    call task_load_com
-    jc .no_task1
-    mov ax, bx
-    call task_spawn
-    jc .no_task1
-    push ax                     ; save PID (ax holds the row number below)
-    mov ax, 16                  ; PID banner lives at row 16 (task rows are 12/13/15)
-    mov [vga_row], ax
-    mov word [vga_col], 0
-    mov si, msg_task1_ok
-    call vga_puts
-    pop ax
-    call vga_putdec16           ; print the PID
-    jmp .spawn1_done
-.no_task1:
-    mov si, msg_no_task1
-    call vga_puts
-.spawn1_done:
-
-    mov si, name_task2
-    call task_load_com
-    jc .no_task2
-    mov ax, bx
-    call task_spawn
-    jc .no_task2
-    push ax                     ; save PID
-    mov ax, 17                  ; PID banner for TASK2 at row 17
-    mov [vga_row], ax
-    mov word [vga_col], 0
-    mov si, msg_task2_ok
-    call vga_puts
-    pop ax
-    call vga_putdec16           ; print the PID
-    jmp .spawn2_done
-.no_task2:
-    mov si, msg_no_task2
-    call vga_puts
-.spawn2_done:
-
-    ; TASK3.COM - keyboard echo (rows 19/20)
+    mov al, 18
+    call vga_clear_row
     mov al, 19
     call vga_clear_row
     mov al, 20
     call vga_clear_row
+    mov al, 21
+    call vga_clear_row
+    mov al, 22
+    call vga_clear_row
+    mov al, 23
+    call vga_clear_row
 
-    mov si, name_task3
+    ; --- load the shell (the only user task; keeps the VGA layout clean) ---
+    mov si, name_shell
     call task_load_com
-    jc .no_task3
+    jc .no_shell
     mov ax, bx
     call task_spawn
-    jc .no_task3
+    jc .no_shell
     push ax
-    mov ax, 18                  ; PID banner for TASK3 at row 18
+    mov ax, 19                  ; PID banner for SHELL at row 19 (shell owns 20-23)
     mov [vga_row], ax
     mov word [vga_col], 0
-    mov si, msg_task3_ok
+    mov si, msg_shell_ok
     call vga_puts
     pop ax
     call vga_putdec16
-    jmp .spawn3_done
-.no_task3:
-    mov si, msg_no_task3
+    jmp .spawn_shell_done
+.no_shell:
+    mov si, msg_no_shell
     call vga_puts
-.spawn3_done:
+.spawn_shell_done:
 
     sti
 
@@ -450,13 +430,19 @@ name_hello   db 'HELLO.TXT', 0
 name_task1   db 'TASK1.COM', 0
 name_task2   db 'TASK2.COM', 0
 name_task3   db 'TASK3.COM', 0
+name_task4   db 'TASK4.COM', 0
+name_shell   db 'SHELL.COM', 0
 
 msg_task1_ok db 'TASK1.COM -> PID ', 0
 msg_task2_ok db 'TASK2.COM -> PID ', 0
 msg_task3_ok db 'TASK3.COM -> PID ', 0
+msg_task4_ok db 'TASK4.COM -> PID ', 0
+msg_shell_ok db 'SHELL.COM -> PID ', 0
 msg_no_task1 db 'TASK1.COM load failed', 13, 10, 0
 msg_no_task2 db 'TASK2.COM load failed', 13, 10, 0
 msg_no_task3 db 'TASK3.COM load failed', 13, 10, 0
+msg_no_task4 db 'TASK4.COM load failed', 13, 10, 0
+msg_no_shell db 'SHELL.COM load failed', 13, 10, 0
 
 demo_file_buf times 4096 db 0
 floppy_buf   times 512 db 0
