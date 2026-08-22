@@ -131,15 +131,16 @@ def fat16():
         fat_size += 1
     hello = (b"Hello from mt8086 FAT16!\r\n" * 120)  # 3480 bytes, 7 clusters
     files = {b"HELLO.TXT": hello}
-    # coreutils: every *.asm in ../coreutils becomes <NAME>.COM
+    # coreutils: every *.bin in ../coreutils becomes <NAME>.COM
+    # (sources are *.asm for NASM programs and *.c for bcc programs)
     import os
     utils_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "coreutils")
     for fn in sorted(os.listdir(utils_dir)):
-        if not fn.endswith(".asm"):
+        if not fn.endswith(".bin"):
             continue
         name = fn[:-4].upper() + ".COM"
         try:
-            with open(os.path.join(utils_dir, fn[:-4] + ".bin"), "rb") as f:
+            with open(os.path.join(utils_dir, fn), "rb") as f:
                 files[name.encode()] = f.read()
         except OSError:
             pass
