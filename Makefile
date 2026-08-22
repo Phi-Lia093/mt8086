@@ -1,56 +1,52 @@
-BOOT_SECT = bootsect.asm
-SYSTEM     = system.asm
-BOOT_OBJ   = bootsect.o
-SYSTEM_OBJ = system.o
-DISK_IMG   = disk.img
-FAT16_IMG  = fat16.img
-FLOPPY_IMG = floppy.img
-MKFAT      = tools/mkfat.py
-TASK4      = tools/task4.asm
-TASK4_OBJ  = task4.bin
-TASK5      = tools/task5.asm
-TASK5_OBJ  = task5.bin
-
+# ============================================================
+# mt8086 - top-level build
+#   system/     kernel (bootsect + system.asm + drivers)
+#   coreutils/  user .COM programs (SHELL, LS, CAT, MKDIR, FORK)
+# Output images land here: disk.img (boot+sys), fat16.img, floppy.img
+# ============================================================
 NASM    = nasm
-NASMFLAGS = -fbin
+NASMFLAGS = -fbin -I$(SYS)
 QEMU    = qemu-system-i386
 QEMUFLAGS = -M isapc -cpu 486 -m 1
 DD      = dd
 RM      = rm -f
-TRUNCATE = truncate
 
-SECTOR_SIZE = 512
-DISK_SIZE_MB = 16
-DISK_SIZE = $(shell echo $$(($(DISK_SIZE_MB) * 1024 * 1024)))
+SYS      = system
+UTIL     = coreutils
 
-# shared defines + driver modules included by system.asm
-KERNEL_SRCS = defs.inc pmm.asm pic.asm pit.asm vga.asm syscall.asm sched.asm kbd.asm disk.asm floppy.asm fat16.asm fd.asm dir.asm
+BOOT_OBJ   = $(SYS)/bootsect.o
+SYSTEM_OBJ = $(SYS)/system.o
+KERNEL_SRCS = $(wildcard $(SYS)/*.asm $(SYS)/*.inc)
+
+UTIL_ASM  = $(wildcard $(UTIL)/*.asm)
+UTIL_BINS = $(patsubst $(UTIL)/%.asm,$(UTIL)/%.bin,$(UTIL_ASM))
+
+DISK_IMG  = disk.img
+FAT16_IMG = fat16.img
+FLOPPY_IMG = floppy.img
 
 .PHONY: all
 all: $(DISK_IMG) $(FAT16_IMG) $(FLOPPY_IMG)
 
 $(DISK_IMG): $(BOOT_OBJ) $(SYSTEM_OBJ)
-	$(DD) if=/dev/zero of=$(DISK_IMG) bs=1M count=$(DISK_SIZE_MB) status=progress
-	$(DD) if=$(BOOT_OBJ) of=$(DISK_IMG) bs=$(SECTOR_SIZE) count=1 conv=notrunc
-	$(DD) if=$(SYSTEM_OBJ) of=$(DISK_IMG) bs=$(SECTOR_SIZE) seek=1 conv=notrunc
+	$(DD) if=/dev/zero of=$@ bs=1M count=16 status=none
+	$(DD) if=$(BOOT_OBJ) of=$@ bs=512 count=1 conv=notrunc
+	$(DD) if=$(SYSTEM_OBJ) of=$@ bs=512 seek=1 conv=notrunc
 
-$(FAT16_IMG): $(MKFAT) $(TASK4_OBJ) $(TASK5_OBJ)
-	python3 $(MKFAT) fat16 $(FAT16_IMG)
-
-$(TASK4_OBJ): $(TASK4)
+$(SYSTEM_OBJ): $(SYS)/system.asm $(KERNEL_SRCS)
 	$(NASM) $(NASMFLAGS) $< -o $@
 
-$(TASK5_OBJ): $(TASK5)
+$(BOOT_OBJ): $(SYS)/bootsect.asm $(SYS)/defs.inc
 	$(NASM) $(NASMFLAGS) $< -o $@
 
-$(FLOPPY_IMG): $(MKFAT)
-	python3 $(MKFAT) floppy $(FLOPPY_IMG)
-
-$(BOOT_OBJ): $(BOOT_SECT) defs.inc
+$(UTIL)/%.bin: $(UTIL)/%.asm $(SYS)/defs.inc
 	$(NASM) $(NASMFLAGS) $< -o $@
 
-$(SYSTEM_OBJ): $(SYSTEM) $(KERNEL_SRCS)
-	$(NASM) $(NASMFLAGS) $< -o $@
+$(FAT16_IMG): $(SYS)/tools/mkfat.py $(UTIL_BINS)
+	python3 $(SYS)/tools/mkfat.py fat16 $@
+
+$(FLOPPY_IMG): $(SYS)/tools/mkfat.py
+	python3 $(SYS)/tools/mkfat.py floppy $@
 
 .PHONY: run
 run: $(DISK_IMG) $(FAT16_IMG) $(FLOPPY_IMG)
@@ -59,7 +55,6 @@ run: $(DISK_IMG) $(FAT16_IMG) $(FLOPPY_IMG)
 		-drive file=$(FAT16_IMG),format=raw,if=ide,index=1 \
 		-drive file=$(FLOPPY_IMG),format=raw,if=floppy,index=0
 
-
 .PHONY: clean
 clean:
-	$(RM) $(BOOT_OBJ) $(SYSTEM_OBJ) $(DISK_IMG) $(FAT16_IMG) $(FLOPPY_IMG) $(TASK4_OBJ) $(TASK5_OBJ)
+	$(RM) $(BOOT_OBJ) $(SYSTEM_OBJ) $(UTIL_BINS) $(DISK_IMG) $(FAT16_IMG) $(FLOPPY_IMG)

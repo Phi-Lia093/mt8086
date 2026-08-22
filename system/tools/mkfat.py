@@ -131,20 +131,18 @@ def fat16():
         fat_size += 1
     hello = (b"Hello from mt8086 FAT16!\r\n" * 120)  # 3480 bytes, 7 clusters
     files = {b"HELLO.TXT": hello}
-    # TASK4.COM is assembled by the Makefile (tools/task4.asm -> task4.bin)
-    try:
-        task4 = open("task4.bin", "rb").read()
-    except OSError:
-        task4 = b""
-    if task4:
-        files[b"TASK4.COM"] = task4
-    # SHELL.COM is assembled by the Makefile (tools/task5.asm -> task5.bin)
-    try:
-        shell = open("task5.bin", "rb").read()
-    except OSError:
-        shell = b""
-    if shell:
-        files[b"SHELL.COM"] = shell
+    # coreutils: every *.asm in ../coreutils becomes <NAME>.COM
+    import os
+    utils_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "coreutils")
+    for fn in sorted(os.listdir(utils_dir)):
+        if not fn.endswith(".asm"):
+            continue
+        name = fn[:-4].upper() + ".COM"
+        try:
+            with open(os.path.join(utils_dir, fn[:-4] + ".bin"), "rb") as f:
+                files[name.encode()] = f.read()
+        except OSError:
+            pass
     build_image("fat16.img", total, root_entries, fat_size, spc, 0xF8,
                 b"MT8086FAT16", False, 0x80, files)
 

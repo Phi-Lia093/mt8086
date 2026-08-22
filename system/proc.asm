@@ -256,12 +256,21 @@ proc_fork:
     mov ax, [proc_ch_seg]
     mov [es:TCB_SEG], ax
     mov [es:TCB_SS], ax
-    ; patch the child's saved frame (offset = its TCB_SP)
-    mov di, [es:TCB_SP]
+    ; The child resumes from the CURRENT fork syscall frame - the rep
+    ; movsw above copied the parent's whole run (incl. its stack), so
+    ; the same frame bytes live at [childseg:proc_bp-16]. Point the
+    ; child's TCB there and patch it, so the child iret's right after
+    ; its fork int 0x30 with AX=0 (the fork-return child path).
+    mov ax, [proc_bp]
+    sub ax, 16
+    mov bx, [proc_ch_seg]
+    mov [es:TCB_SP], ax
+    mov [es:TCB_SS], bx
+    mov di, ax
     mov word [es:di], 0      ; child AX = 0 (fork return)
-    mov [es:di+12], ax       ; es = child seg
-    mov [es:di+14], ax       ; ds = child seg
-    mov [es:di+20], ax       ; cs = child seg
+    mov [es:di+12], bx       ; es = child seg
+    mov [es:di+14], bx       ; ds = child seg
+    mov [es:di+20], bx       ; cs = child seg
     mov ax, [proc_child_pid]
     clc
     ret

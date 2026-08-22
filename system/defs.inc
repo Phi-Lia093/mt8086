@@ -91,6 +91,7 @@ TCB_PAGES  equ 0x12        ; dw pages in this task's run
 TCB_WAIT   equ 0x14        ; dw pid being waited for (0 = any child)
 TCB_RDSEG  equ 0x16        ; dw pending console-read buffer segment
 TCB_RDBCK  equ 0x18        ; dw pending console-read buffer offset
+TCB_ARGS   equ 0x20        ; process command-line args (NUL string, survives exec)
 
 ; ---- open-file table (kernel-global; fds 0-255 = devices, 256+ = files) ----
 ; fds 0..255 are system "device files" (0 = console). No table entries.

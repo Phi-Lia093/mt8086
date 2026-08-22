@@ -77,9 +77,10 @@ fd_ent_store:
     mov ax, [fd_num]
     call fd_entry
     jc .err
-    add si, fdtab
-    mov di, fd_ent
-    mov cx, 8
+    add si, fdtab           ; si = fdtab entry offset
+    mov di, si
+    mov si, fd_ent          ; source = scratch entry
+    mov cx, 8               ; 16 bytes = 8 words
     rep movsw
     clc
     jmp .done
@@ -275,21 +276,28 @@ fd_open:
     je .mode_ok
     jmp .err
 .mode_ok:
-    ; copy the path from the caller (max 12 chars) into fd_path
+    ; copy the path from the caller (max 12 chars) into fd_path.
+    ; NOTE: ds = the caller's segment, so the destination MUST use es
+    ; (kernel), otherwise we'd write into the caller's memory at the
+    ; kernel's fd_path offset.
     mov ax, [ss:bx-2]       ; caller ds
+    push es
     mov ds, ax
+    mov ax, KERNEL_SEG
+    mov es, ax
     mov di, fd_path
     mov cx, 12
 .cp:
     mov al, [si]
-    mov [di], al
+    mov [es:di], al
     inc si
     inc di
     test al, al
     jz .cpd
     loop .cp
-    mov byte [di-1], 0
+    mov byte [es:di-1], 0
 .cpd:
+    pop es
     mov ax, KERNEL_SEG
     mov ds, ax
     ; find a free fd slot (owner == 0)
@@ -312,13 +320,16 @@ fd_open:
     shr ax, 1               ; ax = slot index
     add ax, FD_BASE
     mov [fd_num], ax
-    ; owner = current pid (kernel context: 0)
+    ; owner = current pid (kernel context: 0); set it in BOTH the
+    ; slot and the scratch (fd_ent_store copies the whole scratch over
+    ; the slot, so the scratch must carry the owner too)
     mov ax, [cur_task]
     cmp ax, 0xFFFF
     jne .have_owner
     xor ax, ax
 .have_owner:
     mov [es:si+FD_OWNER], ax
+    mov [fd_ent+FD_OWNER], ax
     ; split the path: find the last '/' (bx = its offset, 0 = none)
     mov si, fd_path
     xor bx, bx

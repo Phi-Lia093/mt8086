@@ -137,29 +137,6 @@ kernel_start:
     sti
 
 main_loop:
-    ; pace the idle loop, then show the tick (preserving the console
-    ; cursor), then yield to tasks
-    mov ah, SYS_SLEEP
-    mov cx, 20
-    int 0x30
-
-    mov ax, [vga_row]
-    push ax
-    mov ax, [vga_col]
-    push ax
-    mov ax, VGA_ROWS - 1
-    mov [vga_row], ax
-    mov word [vga_col], 0
-    mov si, msg_tick
-    call vga_puts
-    mov ax, [tick_count]
-    call vga_puthex16
-    pop ax
-    mov [vga_col], ax
-    pop ax
-    mov [vga_row], ax
-    call vga_sync_cursor
-
     mov ah, SYS_YIELD
     int 0x30
     jmp main_loop
