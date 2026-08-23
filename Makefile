@@ -1,25 +1,31 @@
 # ============================================================
 # mt8086 - top-level build
 #   system/     kernel (bootsect + system.asm + drivers)  [NASM]
-#   coreutils/  user .COM programs:
-#     *.asm     assembly programs (NASM)
-#     *.c       C programs (bcc) linked with coreutils/lib/ (bin86)
-# Output images land here: disk.img (boot+sys), fat16.img, floppy.img
+#   coreutils/  user .COM programs (C via bcc + bin86)
+#
+# Output image: disk.img - a 16 MB MBR-partitioned disk:
+#   LBA 0      boot sector (bootloader + hardcoded partition table)
+#   LBA 1..N   kernel
+#   LBA 64..   partition 1: FAT16 (type 0x06), populated with the
+#              coreutils .COM programs.
+# The image is assembled by build_disk.sh with host tools
+# (fdisk, mkfs.vfat, losetup, mount, cp) - no python.
 # ============================================================
 NASM    = nasm
 NASMFLAGS = -fbin -I$(SYS)
 QEMU    = qemu-system-i386
 QEMUFLAGS = -M isapc -cpu 486 -m 1
-DD      = dd
 RM      = rm -f
 
 # ---- C toolchain (bcc + bin86) ----
+# -T 0x100: ld86 emits text at segment offset 0x100 so all absolute
+# data references match the kernel's .COM load point (seg:0x100).
 BCC       = bcc
 BCCFLAGS   = -0 -c -I -I$(UTIL)/inc
 AS86      = as86
 AS86FLAGS  = -0 -u
 LD86      = ld86
-LD86FLAGS  = -0 -d
+LD86FLAGS  = -0 -d -T 0x100
 
 SYS      = system
 UTIL     = coreutils
@@ -39,19 +45,19 @@ UTIL_BINS = $(patsubst $(UTIL)/%.asm,$(UTIL)/%.bin,$(UTIL_ASM)) \
 # C runtime: crt0 + syscall wrappers + libc + bcc runtime helpers
 CRT_OBJ   = $(UTIL_LIB)/crt0.o
 LIBC_OBJS = $(UTIL_LIB)/syscalls.o $(UTIL_LIB)/rt.o \
-            $(UTIL_LIB)/string.o $(UTIL_LIB)/stdio.o
+            $(UTIL_LIB)/ctype.o $(UTIL_LIB)/string.o \
+            $(UTIL_LIB)/stdlib.o $(UTIL_LIB)/stdio.o
 
 DISK_IMG  = disk.img
-FAT16_IMG = fat16.img
-FLOPPY_IMG = floppy.img
+BUILD_SH  = build_disk.sh
 
 .PHONY: all
-all: $(DISK_IMG) $(FAT16_IMG) $(FLOPPY_IMG)
+all: $(DISK_IMG)
 
-$(DISK_IMG): $(BOOT_OBJ) $(SYSTEM_OBJ)
-	$(DD) if=/dev/zero of=$@ bs=1M count=16 status=none
-	$(DD) if=$(BOOT_OBJ) of=$@ bs=512 count=1 conv=notrunc
-	$(DD) if=$(SYSTEM_OBJ) of=$@ bs=512 seek=1 conv=notrunc
+# The disk image is assembled by build_disk.sh: it needs the compiled
+# boot sector, kernel, and every .COM binary (copied into part1).
+$(DISK_IMG): $(BOOT_OBJ) $(SYSTEM_OBJ) $(UTIL_BINS) $(BUILD_SH)
+	./$(BUILD_SH)
 
 $(SYSTEM_OBJ): $(SYS)/system.asm $(KERNEL_SRCS)
 	$(NASM) $(NASMFLAGS) $< -o $@
@@ -76,21 +82,12 @@ $(UTIL_LIB)/%.o: $(UTIL_LIB)/%.s
 $(UTIL)/%.bin: $(UTIL)/%.o $(CRT_OBJ) $(LIBC_OBJS)
 	$(LD86) $(LD86FLAGS) -o $@ $(CRT_OBJ) $(LIBC_OBJS) $<
 
-$(FAT16_IMG): $(SYS)/tools/mkfat.py $(UTIL_BINS)
-	python3 $(SYS)/tools/mkfat.py fat16 $@
-
-$(FLOPPY_IMG): $(SYS)/tools/mkfat.py
-	python3 $(SYS)/tools/mkfat.py floppy $@
-
 .PHONY: run
-run: $(DISK_IMG) $(FAT16_IMG) $(FLOPPY_IMG)
-	$(QEMU) $(QEMUFLAGS) \
-		-drive file=$(DISK_IMG),format=raw,if=ide,index=0 \
-		-drive file=$(FAT16_IMG),format=raw,if=ide,index=1 \
-		-drive file=$(FLOPPY_IMG),format=raw,if=floppy,index=0
+run: $(DISK_IMG)
+	$(QEMU) $(QEMUFLAGS) -drive file=$(DISK_IMG),format=raw,if=ide,index=0
 
 .PHONY: clean
 clean:
-	$(RM) $(BOOT_OBJ) $(SYSTEM_OBJ) $(UTIL_BINS) $(DISK_IMG) $(FAT16_IMG) $(FLOPPY_IMG) \
+	$(RM) $(BOOT_OBJ) $(SYSTEM_OBJ) $(UTIL_BINS) $(DISK_IMG) \
 	      $(UTIL)/*.o $(UTIL_LIB)/*.o
 

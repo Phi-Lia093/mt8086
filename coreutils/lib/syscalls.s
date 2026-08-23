@@ -32,6 +32,7 @@ SYS_TIME     equ 23
 SYS_UNAME    equ 24
 SYS_READDIR  equ 25
 SYS_BRK      equ 26
+SYS_ATA_MASK equ 27
 SYS_IOCTL    equ 28
 
 .text
@@ -278,6 +279,13 @@ _brk:
     mov ah,*SYS_BRK
     int 0x30
     pop bp
+    ret
+
+; int ata_mask()  -> bitmask of present ATA drives (bit n = drive n)
+export _ata_mask
+_ata_mask:
+    mov ah,*SYS_ATA_MASK
+    int 0x30
     ret
 
 ; int ioctl(fd, data)

@@ -64,7 +64,28 @@ FAT_DEV_ATA2 equ 2            ; secondary master
 FAT_DEV_ATA3 equ 3            ; secondary slave
 FAT_DEV_FDD  equ 4            ; floppy drive A:
 
-; ---- multitasking / TCB-in-process ----
+; ---- MBR / partition support ----
+; 4 IDE drives (0-3 = hda..hdd); each may carry a classic MBR with
+; 4 primary partitions. Global partition number n = drive*4 + slot:
+;   hda1..hda4 = 1..4   hdb1..hdb4 = 5..8
+;   hdc1..hdc4 = 9..12  hdd1..hdd4 = 13..16
+N_IDE        equ 4
+MBR_NPARTS   equ 4
+MAX_PART_N   equ 16
+MBR_SIG      equ 0xAA55
+MBR_PT_OFF   equ 0x1BE
+; kernel partition-table entry layout (8 bytes each)
+PART_START   equ 0            ; dw LBA[15:0]
+PART_START_HI equ 2           ; db LBA[23:16]
+PART_TYPE    equ 3            ; db partition type (0 = empty)
+PART_BOOT    equ 4            ; db boot flag (0x80 = bootable)
+; device fds
+FD_DISK_0    equ 1            ; hda..hdd = fd 1..4 (FD_DISK_0 + device)
+FD_PART_0    equ 5            ; hda1..hdd4 = fd 5..20 (FD_PART_0 + part_n - 1)
+PART_LAST_FD equ 20
+FD_PART_SWITCH equ 21         ; write n (1..16) to select root partition;
+                              ; read to get the current root partition
+
 ; The kernel reserves all of 0x00000..0x0FFFF (16 pages) for itself
 ; and future kmods. User space starts at 0x10000 (PMM_USER_START).
 ; Each task owns a contiguous page run inside one 64KB window:
@@ -148,4 +169,5 @@ SYS_RENAME     equ 21            ; SI=old path, CX=new name (caller DS) -> AX=0 
 SYS_DUP        equ 22            ; BX=fd -> AX = new fd
 SYS_READDIR    equ 25            ; BX=index, CX=buf offset (caller DS) -> AX=0 ok/1 end/0xFFFF err
 SYS_BRK        equ 26            ; no args -> AX = current pages (brk foundation)
+SYS_ATA_MASK   equ 27            ; no args -> AX = bitmask of present ATA drives
 SYS_IOCTL      equ 28            ; BX=fd, CX=data. console: 0 = clear screen

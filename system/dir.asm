@@ -61,6 +61,8 @@ fat_lookup_entry:
     je .skip
     cmp byte [fat_sector_buf+di+11], 0x0F
     je .skip                ; LFN entry
+    cmp byte [fat_sector_buf+di+11], 0x08
+    je .skip                ; volume label
     ; compare 11 bytes
     push si
     push di
@@ -172,6 +174,7 @@ fat_resolve:
     cmp byte [dir_path_buf], '/'
     jne .use_start
     mov word [dir_cur], 0
+    mov word [dir_scan], dir_path_buf
     jmp .comp_loop
 .use_start:
     mov ax, [fat_res_start]
@@ -264,7 +267,11 @@ fat_resolve:
 .done_all:
     ; no more components: return the last resolved entry
     cmp byte [dir_res_flag], 0
-    je .fail
+    jne .ok
+    cmp word [dir_cur], 0
+    jne .fail
+    mov byte [fat_lookup_attr], 0x10   ; resolving to root is a directory
+.ok:
     mov ax, [fat_cur_entry_cl]
     mov cx, [fat_cur_entry_sz]
     clc
@@ -582,7 +589,11 @@ dir_readdir:
     je .end
     cmp al, 0xE5
     je .skip
+    cmp al, '.'                  ; "." / ".." entries are metadata
+    je .skip
     cmp byte [fat_sector_buf+di+11], 0x0F
+    je .skip
+    cmp byte [fat_sector_buf+di+11], 0x08   ; volume label
     je .skip
     ; found a live entry: count down
     mov ax, [dir_idx]

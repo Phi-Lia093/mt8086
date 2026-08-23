@@ -5,7 +5,9 @@
 ; ============================================================
 
 ; fat_read_lba: read one sector of mounted device into fat_sector_buf
-; in: ax = LBA ; out: cf=0 ok
+; in: ax = LBA (partition-relative) ; out: cf=0 ok
+; The current root partition's base LBA (fat_base_lba) is added before
+; hitting the driver, so the whole FAT stack works on partitions.
 fat_read_lba:
     push ax
     push bx
@@ -14,37 +16,27 @@ fat_read_lba:
     push es
     push di
 
+    ; LBA += fat_base_lba (24-bit add)
+    mov cx, ax
+    add cx, [fat_base_lba]
+    mov dl, 0
+    adc dl, 0
+    mov al, [fat_base_hi]
+    add al, dl              ; al = LBA[23:16]
+
     cmp byte [fat_device], FAT_DEV_FDD
     jae .floppy
 
-    ; ATA path: port from device&2, drive from device&1
-    mov bx, ATA_PRI
-    test byte [fat_device], 2
-    jz .port_ok
-    mov bx, ATA_SEC
-.port_ok:
-    mov dh, [fat_device]
-    and dh, 1
-    shl dh, 1
-    shl dh, 1
-    shl dh, 1
-    shl dh, 1
-    or dh, 0xE0             ; drive/head byte, LBA[27:24]=0
-    mov cx, ax              ; LBA low word
-    xor dl, dl              ; LBA[23:16] = 0
-    mov di, fat_sector_buf
-    mov ax, KERNEL_SEG
-    mov es, ax
-    mov al, 1               ; one sector (AFTER es setup - don't clobber!)
-    call ata_read_lba28
+    mov dl, [fat_device]    ; device 0-3
+    call dev_read_lba
     jmp .done
 
 .floppy:
-    mov cx, ax              ; save LBA
+    mov ax, cx
     mov di, fat_sector_buf
     mov ax, KERNEL_SEG
     mov es, ax
-    mov ax, cx              ; restore LBA
+    mov ax, cx
     call fdc_read_lba
 .done:
     pop di
@@ -296,6 +288,8 @@ fat_find_entry:
     je .skip
     cmp byte [fat_sector_buf+di+11], 0x0F
     je .skip                ; LFN entry
+    cmp byte [fat_sector_buf+di+11], 0x08
+    je .skip                ; volume label
     ; compare 11 bytes
     push si
     push di
@@ -517,6 +511,8 @@ fat_list_root:
     je .skip
     cmp byte [fat_sector_buf+di+11], 0x0F
     je .skip
+    cmp byte [fat_sector_buf+di+11], 0x08   ; volume label
+    je .skip
     ; print 8.3 name
     push di
     mov bx, di
@@ -600,7 +596,7 @@ fat_mount_first:
 ; ============================================================
 
 ; fat_write_lba: write one sector to the mounted device from fat_sector_buf
-; in: ax = LBA ; out: cf=0 ok
+; in: ax = LBA (partition-relative) ; out: cf=0 ok
 fat_write_lba:
     push ax
     push bx
@@ -609,28 +605,19 @@ fat_write_lba:
     push ds
     push si
 
+    ; LBA += fat_base_lba (24-bit add)
+    mov cx, ax
+    add cx, [fat_base_lba]
+    mov dl, 0
+    adc dl, 0
+    mov al, [fat_base_hi]
+    add al, dl              ; al = LBA[23:16]
+
     cmp byte [fat_device], FAT_DEV_FDD
     jae .floppy
 
-    mov bx, ATA_PRI
-    test byte [fat_device], 2
-    jz .port_ok
-    mov bx, ATA_SEC
-.port_ok:
-    mov dh, [fat_device]
-    and dh, 1
-    shl dh, 1
-    shl dh, 1
-    shl dh, 1
-    shl dh, 1
-    or dh, 0xE0             ; drive/head byte
-    mov cx, ax
-    xor dl, dl
-    mov ax, KERNEL_SEG
-    mov ds, ax
-    mov si, fat_sector_buf
-    mov al, 1
-    call ata_write_lba28
+    mov dl, [fat_device]
+    call dev_write_lba
     jmp .done
 .floppy:
     stc                     ; FDC write not implemented
@@ -1148,6 +1135,8 @@ fat_write_selftest:
 ; ---- BSS ----
 fat_device    db 0
 fat_spc       db 0
+fat_base_lba  dw 0          ; partition base LBA[15:0] added to every FAT sector op
+fat_base_hi   db 0          ; partition base LBA[23:16]
 fat_resvd     dw 0
 fat_nfats     db 0
 fat_rootent   dw 0

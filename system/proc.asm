@@ -68,6 +68,12 @@ proc_uname:
     ret
 
 ; proc_exit: in ax = status, bx = bp. Current task -> zombie, wakes parent.
+; If a parent is blocked in waitpid for us, we reap DIRECTLY into its
+; pending request: its resume AX becomes our pid and the status is
+; written to its status pointer, so the parent's waitpid returns with
+; the real result (no "try again" retry dance). Our task slot is freed
+; here; our pages are freed by the parent's next waitpid call (they are
+; parked in proc_orphan_seg/pages) because we cannot free our own stack.
 proc_exit:
     cmp word [cur_task], 0xFFFF
     je .halt
@@ -76,12 +82,19 @@ proc_exit:
     call tcb_ptr
     mov [es:TCB_STATUS], ax
     mov byte [es:TCB_STATE], 3
+    mov ax, es
+    mov [proc_my_seg], ax     ; my (child) segment
+    mov ax, [es:TCB_PAGES]
+    mov [proc_my_pages], ax
     mov ax, [es:TCB_PID]
     mov [proc_my_pid], ax    ; my pid
+    mov ax, [es:TCB_STATUS]
+    mov [proc_my_status], ax ; my status
     call fd_close_pid       ; free this task's open files
     mov ax, [es:TCB_PPID]
     mov [proc_my_ppid], ax   ; my ppid = the waiting parent's pid
     push es                  ; es is clobbered by the scan
+    mov byte [proc_woke], 0
     mov cx, N_TASKS
     xor bx, bx
 .wscan:
@@ -99,10 +112,37 @@ proc_exit:
     cmp ax, [proc_my_pid]    ; waiter waiting for me?
     jne .wnext
 .wake:
+    ; es = the parent's TCB segment. Reap ourselves into its pending
+    ; waitpid: ready + resume AX = our pid + status written to its ptr.
+    mov byte [proc_woke], 1
     mov byte [es:TCB_STATE], 1
+    mov si, [es:TCB_SP]
+    mov ax, [proc_my_pid]
+    mov word [es:si], ax     ; parent resume AX = child pid
+    mov bx, [proc_status_ptr]
+    test bx, bx
+    jz .wnext
+    push ds
+    mov ax, es               ; the parent's segment is its own data segment
+    mov ds, ax
+    mov ax, [proc_my_status]
+    mov [bx], ax
+    pop ds
 .wnext:
     inc bx
     loop .wscan
+    ; only free the slot (and park our pages) if a parent was direct-reaped.
+    ; Otherwise stay a zombie: the parent's later waitpid reaps us normally.
+    cmp byte [proc_woke], 0
+    je .stay_zombie
+    mov bx, [cur_task]
+    shl bx, 1
+    mov word [task_list + bx], 0xFFFF
+    mov ax, [proc_my_seg]
+    mov [proc_orphan_seg], ax
+    mov ax, [proc_my_pages]
+    mov [proc_orphan_pages], ax
+.stay_zombie:
     pop es
     mov bx, [proc_bp]
     call sched_save_frame
@@ -115,11 +155,22 @@ proc_exit:
 
 ; proc_waitpid: in ax = want_pid (0=any), cx = &status (0=none), bx = bp
 ; out ax = child pid (cf=0); or 0xFFFF with cf=1 if no such child.
-; If a matching child is alive, the task blocks and retries on wake.
+; If a matching child is alive, the task blocks; when it exits, proc_exit
+; reaps directly into this pending request (resume AX = child pid).
 proc_waitpid:
+    ; save the arguments BEFORE the orphan cleanup (it clobbers ax/cx)
     mov [proc_want], ax
     mov [proc_status_ptr], cx
     mov [proc_bp], bx
+    ; free orphan pages left by a previous direct-reap (see proc_exit)
+    mov ax, [proc_orphan_pages]
+    test ax, ax
+    jz .no_orphan
+    mov cx, ax
+    mov ax, [proc_orphan_seg]
+    mov word [proc_orphan_pages], 0
+    call pmm_free_pages
+.no_orphan:
     push bx
     mov bx, [cur_task]
     call tcb_ptr
@@ -147,13 +198,13 @@ proc_waitpid:
 .match:
     cmp byte [es:TCB_STATE], 3
     je .reap
-    ; child alive -> block and retry when woken
+    ; child alive -> block; proc_exit will direct-reap into us on exit
     mov es, [proc_cur_seg]
     mov byte [es:TCB_STATE], TCB_STATE_WAIT
     mov ax, [proc_want]
     mov [es:TCB_WAIT], ax
     mov bx, [proc_bp]
-    mov word [ss:bx-16], 0xFFFF ; resume with "try again" (frame is on SS)
+    mov word [ss:bx-16], 0xFFFF ; placeholder AX (proc_exit overwrites it)
     call sched_save_frame
     call sched_switch        ; never returns
     ret
@@ -373,6 +424,12 @@ os_uname_len equ $ - os_uname_str
 proc_bp         dw 0
 proc_want       dw 0
 proc_status_ptr dw 0
+proc_my_seg     dw 0            ; exiting task's segment
+proc_my_pages   dw 0            ; exiting task's page count
+proc_my_status  dw 0            ; exiting task's exit status
+proc_orphan_seg dw 0            ; pages to free on the next waitpid
+proc_orphan_pages dw 0
+proc_woke       db 0            ; proc_exit: a parent was direct-reaped
 proc_my_pid     dw 0
 proc_my_ppid    dw 0
 proc_cur_seg    dw 0

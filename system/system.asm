@@ -27,6 +27,7 @@ entry:
 %include "fat16.asm"
 %include "fd.asm"
 %include "dir.asm"
+%include "mbr.asm"
 
 ; ============================================================
 kernel_start:
@@ -81,11 +82,18 @@ kernel_start:
     call ata_init
     call ata_print
 
-    call fat_mount_first
+    ; scan all present drives for MBR partition tables. The boot
+    ; sector carries a hardcoded partition table (see bootsect.asm).
+    call mbr_scan
+    call part_print
+    ; mount partition 1 (FAT16 @ LBA 64) as the boot root
+    mov ax, 1
+    call part_select
     jc .no_fs
+    mov al, [fat_device]
+    mov [fat_boot_device], al
     call fat_print_info
     call fat_list_root
-
     jmp .fdc_test
 .no_fs:
     mov si, msg_no_fs

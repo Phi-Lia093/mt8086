@@ -138,6 +138,19 @@ msg_too_big db 'ERROR: kernel exceeds load cap!', 13, 10, 0
 msg_read_error db 'ERROR: Read error!', 13, 10, 0
 msg_invalid_count db 'ERROR: Invalid sector count!', 13, 10, 0
 
+; ---- MBR partition table ----
+; This boot sector doubles as the MBR. The partition table is hardcoded
+; to match build_disk.sh / the 16 MB disk layout:
+;   part1: FAT16 (0x06), bootable, starts at LBA 64 (32 KB of boot area
+;   before it) and fills the rest of the disk (32768 - 64 = 32704 sectors).
+; CHS fields are informational only - the kernel uses the LBA fields.
+times 446 - ($ - $$) db 0
+db 0x80                 ; boot flag
+db 0x01, 0x08, 0x00     ; CHS start: LBA 64 -> head 1, sector 2, cyl 0
+db 0x06                 ; partition type: FAT16 (< 32 MB)
+db 0x08, 0x20, 0x20     ; CHS end: LBA 32767 -> head 8, sector 8, cyl 32
+dd 64                   ; LBA start (little-endian)
+dd 32704                ; size in sectors (32768 - 64)
 times 510 - ($ - $$) db 0
 dw 0xAA55
 

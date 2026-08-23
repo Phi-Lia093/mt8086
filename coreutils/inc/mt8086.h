@@ -33,11 +33,18 @@
 #define SYS_UNAME   24      /* CX = dest offset */
 #define SYS_READDIR 25      /* BX = index, CX = buf offset */
 #define SYS_BRK     26      /* AX = current pages */
+#define SYS_ATA_MASK 27     /* AX = bitmask of present ATA drives */
 #define SYS_IOCTL   28      /* BX = fd, CX = data */
 
 /* ---- task constants ---- */
 #define TCB_ARGS 0x20       /* process command-line args (NUL string) */
 #define FD_CONSOLE 0        /* fd 0 = console */
+
+/* ---- block-device / partition fds (MBR support) ---- */
+#define FD_DISK_0      1    /* hda..hdd = fd 1..4  (FD_DISK_0 + device) */
+#define FD_PART_0      5    /* hda1..hdd4 = fd 5..20 (FD_PART_0 + n - 1) */
+#define FD_PART_SWITCH 21   /* write n (1..16) to select root partition,
+                               read to query (0 = whole-disk boot volume) */
 
 #define NULL 0
 
@@ -65,15 +72,13 @@ int readdir();      /* BX = index, CX = buf */
 int brk();
 int time();
 int uname();        /* CX = dest */
+int ata_mask();     /* -> bitmask of present ATA drives (bit n = drive n) */
 int ioctl();        /* BX = fd, CX = data */
 
-/* ---- libc (coreutils/lib/string.c, stdio.c) ---- */
-int strlen(); char *strcpy(); char *strncpy();
-int strcmp(); int strncmp();
-char *memcpy(); char *memset(); int memcmp();
-int putchar();      /* int c -> fd 0 */
-int puts();         /* write a NUL string to fd 0, no trailing newline */
-int printf();       /* minimal: %c %s %d %u %x %% (up to 8 args) */
-int getchar();      /* blocking console read of one byte */
+/* ---- libc: pull in the standard headers (string/stdlib/stdio/ctype) ---- */
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <ctype.h>
 
 #endif /* MT8086_H */

@@ -477,6 +477,10 @@ fd_read:
     mov ax, [fd_num]
     cmp ax, 0
     je .kbd
+    cmp ax, FD_PART_SWITCH
+    je .part_read
+    cmp ax, PART_LAST_FD
+    jbe .blk
     cmp ax, FD_BASE
     jb .err                  ; reserved device fds: no such device
     ; file read
@@ -572,6 +576,12 @@ fd_read:
     xor ax, ax
     clc
     ret
+.blk:
+    call fd_blk_read
+    ret
+.part_read:
+    call fd_part_read
+    ret
 .err:
     mov ax, 0xFFFF
     stc
@@ -590,6 +600,10 @@ fd_write:
     mov ax, [fd_num]
     cmp ax, 0
     je .console
+    cmp ax, FD_PART_SWITCH
+    je .part_write
+    cmp ax, PART_LAST_FD
+    jbe .blk
     cmp ax, FD_BASE
     jb .err                  ; reserved device fds: no such device
     mov ax, [fd_num]
@@ -612,6 +626,12 @@ fd_write:
     mov ds, ax
     mov ax, [fd_len]
     clc
+    ret
+.blk:
+    call fd_blk_write
+    ret
+.part_write:
+    call fd_part_write
     ret
 .err:
     mov ax, 0xFFFF
@@ -721,6 +741,391 @@ fd_file_write:
     stc
     ret
 
+; ============================================================
+; Block-device fds (1..20) + root-partition switch (fd 21)
+; ============================================================
+
+; fd_blk_setup: resolve [fd_num] -> [dev_drive], [dev_base], [dev_base_hi].
+; cf=1 invalid fd or empty partition slot.
+fd_blk_setup:
+    mov ax, [fd_num]
+    cmp ax, FD_DISK_0
+    jb .bad
+    cmp ax, 4
+    jbe .disk
+    cmp ax, PART_LAST_FD
+    jbe .part
+    jmp .bad
+.disk:
+    dec ax
+    mov [dev_drive], al
+    mov word [dev_base], 0
+    mov byte [dev_base_hi], 0
+    clc
+    ret
+.part:
+    sub ax, FD_PART_0 - 1        ; part_n = fd - 4  (1..16)
+    call part_lookup             ; ax = n -> dl = drive, si = entry
+    jc .bad
+    mov [dev_drive], dl
+    mov ax, [si+PART_START]
+    mov [dev_base], ax
+    mov al, [si+PART_START_HI]
+    mov [dev_base_hi], al
+    clc
+    ret
+.bad:
+    stc
+    ret
+
+; fd_dev_pos_get: in ax = fd, out dx:ax = 32-bit stream position
+fd_dev_pos_get:
+    push bx
+    shl ax, 1
+    shl ax, 1
+    mov bx, ax
+    mov ax, [dev_pos+bx]
+    mov dx, [dev_pos+bx+2]
+    pop bx
+    ret
+
+; fd_dev_pos_set: in ax = fd, cx = low, dx = high
+fd_dev_pos_set:
+    push bx
+    shl ax, 1
+    shl ax, 1
+    mov bx, ax
+    mov [dev_pos+bx], cx
+    mov [dev_pos+bx+2], dx
+    pop bx
+    ret
+
+; fd_blk_read: stream read from a block-device fd.
+; in: [fd_num] 1..20, [fd_buf_off], [fd_len], [fd_caller_ds]
+; out: ax = bytes read, cf=0; 0xFFFF, cf=1 on error.
+fd_blk_read:
+    mov word [fd_ret], 0
+    call fd_blk_setup
+    jc .err
+    mov ax, [fd_num]
+    call fd_dev_pos_get
+    mov [dev_pos_tmp], ax
+    mov [dev_pos_tmp+2], dx
+.loop:
+    mov ax, [fd_len]
+    test ax, ax
+    jz .done
+    ; pos = dev_pos_tmp (32-bit dx:ax)
+    mov ax, [dev_pos_tmp]
+    mov dx, [dev_pos_tmp+2]
+    ; pos = dev_pos_tmp (32-bit dx:ax)
+    mov ax, [dev_pos_tmp]
+    mov dx, [dev_pos_tmp+2]
+    ; keep the two halves (si = pos low, di = pos high) so the
+    ; cl-based shifts below never touch cx (the LBA accumulator)
+    mov si, ax
+    mov di, dx
+    ; bx = byte offset in sector = pos_low & 511
+    mov bx, ax
+    and bx, 511
+    ; pos_high << 7 -> ax, saved to si after pos_low is consumed
+    mov ax, di
+    shl ax, 1
+    shl ax, 1
+    shl ax, 1
+    shl ax, 1
+    shl ax, 1
+    shl ax, 1
+    shl ax, 1
+    ; pos_low >> 9 -> dx
+    mov dx, si
+    mov cl, 9
+    shr dx, cl
+    mov si, ax              ; si = pos_high << 7
+    ; pos_high >> 9 -> al (LBA[23:16])
+    mov ax, di
+    mov cl, 9
+    shr ax, cl
+    ; NOW assemble cx (no further cl ops until dev_read_lba)
+    mov cx, dx
+    add cx, si              ; cx = LBA[15:0]
+    ; sector LBA += partition base (24-bit): cx += dev_base, al += carry+base_hi
+    add cx, [dev_base]
+    mov dl, 0
+    adc dl, 0               ; carry
+    mov dh, [dev_base_hi]
+    add al, dl
+    add al, dh              ; al = LBA[23:16]
+    ; n = min(len, 512 - off)
+    mov dx, 512
+    sub dx, bx
+    cmp dx, [fd_len]
+    jbe .n1
+    mov dx, [fd_len]
+.n1:
+    test dx, dx
+    jz .done
+    mov [fd_n], dx
+    mov dl, [dev_drive]
+    call dev_read_lba
+    jc .err
+    ; copy fat_sector_buf+off -> caller buffer
+    mov ax, [fd_caller_ds]
+    mov es, ax
+    mov di, [fd_buf_off]
+    mov si, bx
+    add si, fat_sector_buf
+    mov cx, [fd_n]
+    rep movsb
+    ; advance pos / buf / len / total
+    mov ax, [fd_n]
+    mov cx, [dev_pos_tmp]
+    add cx, ax
+    mov [dev_pos_tmp], cx
+    adc word [dev_pos_tmp+2], 0
+    mov ax, [fd_buf_off]
+    add ax, [fd_n]
+    mov [fd_buf_off], ax
+    mov ax, [fd_len]
+    sub ax, [fd_n]
+    mov [fd_len], ax
+    mov ax, [fd_ret]
+    add ax, [fd_n]
+    mov [fd_ret], ax
+    jmp .loop
+.done:
+    mov ax, [fd_num]
+    mov cx, [dev_pos_tmp]
+    mov dx, [dev_pos_tmp+2]
+    call fd_dev_pos_set
+    mov ax, [fd_ret]
+    clc
+    ret
+.err:
+    mov ax, [fd_num]
+    mov cx, [dev_pos_tmp]
+    mov dx, [dev_pos_tmp+2]
+    call fd_dev_pos_set
+    mov ax, 0xFFFF
+    stc
+    ret
+
+; fd_blk_write: stream write to a block-device fd (RMW for partial sectors).
+; in: [fd_num] 1..20, [fd_buf_off], [fd_len], [fd_caller_ds]
+; out: ax = bytes written, cf=0; 0xFFFF, cf=1 on error.
+fd_blk_write:
+    mov word [fd_ret], 0
+    call fd_blk_setup
+    jc .err
+    mov ax, [fd_num]
+    call fd_dev_pos_get
+    mov [dev_pos_tmp], ax
+    mov [dev_pos_tmp+2], dx
+.loop:
+    mov ax, [fd_len]
+    test ax, ax
+    jz .done
+    ; lba / off from pos (same math as fd_blk_read)
+    mov ax, [dev_pos_tmp]
+    mov dx, [dev_pos_tmp+2]
+    mov si, ax
+    mov di, dx
+    mov bx, ax
+    and bx, 511
+    mov ax, di
+    shl ax, 1
+    shl ax, 1
+    shl ax, 1
+    shl ax, 1
+    shl ax, 1
+    shl ax, 1
+    shl ax, 1
+    mov dx, si
+    mov cl, 9
+    shr dx, cl
+    mov si, ax              ; si = pos_high << 7
+    mov ax, di
+    mov cl, 9
+    shr ax, cl
+    mov cx, dx
+    add cx, si              ; cx = LBA[15:0]
+    add cx, [dev_base]
+    mov dl, 0
+    adc dl, 0
+    mov dh, [dev_base_hi]
+    add al, dl
+    add al, dh              ; al = LBA[23:16]
+    ; n = min(len, 512 - off)
+    mov dx, 512
+    sub dx, bx
+    cmp dx, [fd_len]
+    jbe .n1
+    mov dx, [fd_len]
+.n1:
+    test dx, dx
+    jz .done
+    mov [fd_n], dx
+    ; read-modify-write unless we cover a full sector at offset 0
+    cmp bx, 0
+    jne .rmw
+    cmp word [fd_n], 512
+    je .have
+.rmw:
+    mov dl, [dev_drive]
+    call dev_read_lba
+    jc .err
+.have:
+    ; copy caller buffer -> fat_sector_buf+off (ds=caller, es=KERNEL)
+    mov ax, [fd_caller_ds]
+    mov ds, ax
+    mov si, [fd_buf_off]
+    mov ax, KERNEL_SEG
+    mov es, ax
+    mov di, bx
+    add di, fat_sector_buf
+    mov cx, [fd_n]
+    rep movsb
+    mov ax, KERNEL_SEG
+    mov ds, ax
+    mov dl, [dev_drive]
+    call dev_write_lba
+    jc .err
+    ; advance pos / buf / len / total
+    mov ax, [fd_n]
+    mov cx, [dev_pos_tmp]
+    add cx, ax
+    mov [dev_pos_tmp], cx
+    adc word [dev_pos_tmp+2], 0
+    mov ax, [fd_buf_off]
+    add ax, [fd_n]
+    mov [fd_buf_off], ax
+    mov ax, [fd_len]
+    sub ax, [fd_n]
+    mov [fd_len], ax
+    mov ax, [fd_ret]
+    add ax, [fd_n]
+    mov [fd_ret], ax
+    jmp .loop
+.done:
+    mov ax, [fd_num]
+    mov cx, [dev_pos_tmp]
+    mov dx, [dev_pos_tmp+2]
+    call fd_dev_pos_set
+    mov ax, [fd_ret]
+    clc
+    ret
+.err:
+    mov ax, [fd_num]
+    mov cx, [dev_pos_tmp]
+    mov dx, [dev_pos_tmp+2]
+    call fd_dev_pos_set
+    mov ax, 0xFFFF
+    stc
+    ret
+
+; fd_part_write: write to fd 21 - parse a decimal (or raw-byte) partition
+; number from the caller buffer and select it as the current root.
+fd_part_write:
+    mov ax, [fd_len]
+    mov [fd_ret], ax
+    test ax, ax
+    jz .err
+    mov ax, [fd_caller_ds]
+    mov es, ax
+    mov si, [fd_buf_off]
+    mov cx, [fd_len]
+    xor dx, dx              ; value
+    xor bx, bx              ; digit count
+.parse:
+    mov al, [es:si]
+    cmp al, '0'
+    jb .parsed
+    cmp al, '9'
+    ja .parsed
+    sub al, '0'
+    xor ah, ah
+    push cx
+    mov cx, dx
+    shl cx, 1
+    mov bx, cx
+    shl cx, 1
+    shl cx, 1
+    add cx, bx
+    add cx, ax
+    mov dx, cx
+    pop cx
+    inc bx
+    inc si
+    loop .parse
+.parsed:
+    test bx, bx
+    jnz .have
+    ; no digits: treat the first buffer byte as a raw value
+    mov al, [es:si]
+    xor ah, ah
+    mov dx, ax
+.have:
+    cmp dx, MAX_PART_N
+    ja .err
+    mov ax, dx
+    call part_select
+    jc .err
+    mov ax, [fd_ret]
+    clc
+    ret
+.err:
+    mov ax, 0xFFFF
+    stc
+    ret
+
+; fd_part_read: read from fd 21 - the current root partition as ASCII.
+fd_part_read:
+    mov ax, [fd_len]
+    test ax, ax
+    jz .eof
+    ; build decimal of cur_part (0..16, at most 2 digits)
+    mov al, [cur_part]
+    xor ah, ah
+    mov cx, 10
+    xor dx, dx
+    div cx                  ; ax = tens, dx = ones
+    mov bx, ax
+    mov ax, dx
+    add al, '0'
+    mov [dev_num_buf+1], al
+    mov al, bl
+    add al, '0'
+    mov [dev_num_buf], al
+    xor bx, bx
+    cmp byte [dev_num_buf], '0'
+    jne .have
+    mov bx, 1               ; skip the leading zero
+.have:
+    mov si, bx
+    add si, dev_num_buf
+    mov ax, 2
+    sub ax, bx              ; digit count
+    cmp ax, [fd_len]
+    jbe .n
+    mov ax, [fd_len]
+.n:
+    mov [fd_n], ax
+    test ax, ax
+    jz .nul
+    mov ax, [fd_caller_ds]
+    mov es, ax
+    mov di, [fd_buf_off]
+    mov cx, [fd_n]
+    rep movsb
+.nul:
+    mov ax, [fd_n]
+    clc
+    ret
+.eof:
+    xor ax, ax
+    clc
+    ret
+
 ; fd_close: in ax = fd, bx = bp. out ax = 0.
 fd_close:
     mov [fd_bp], bx
@@ -759,7 +1164,20 @@ fd_lseek:
     mov [fd_num], ax
     mov [fd_off], cx
     cmp ax, FD_BASE
-    jb .err                  ; devices are not seekable
+    jae .file
+    ; device block fds (1..20) are seekable; console and part-switch are not
+    cmp ax, FD_DISK_0
+    jb .err
+    cmp ax, PART_LAST_FD
+    ja .err
+    mov ax, [fd_num]
+    mov cx, [fd_off]
+    xor dx, dx
+    call fd_dev_pos_set
+    mov ax, [fd_off]
+    clc
+    ret
+.file:
     mov ax, [fd_num]
     call fd_ent_load
     jc .err
@@ -816,9 +1234,7 @@ fd_dup:
     clc
     ret
 .device:
-    ; console dup = the shared console (fd 0); other device fds error
-    cmp ax, 0
-    jne .err
+    ; device fds are global/shared: dup returns the same fd number
     clc
     ret
 .err:
@@ -1223,6 +1639,14 @@ fd_ws_diroff dw 0
 fd_parent_cl dw 0
 fd_pid       dw 0
 fd_pid2      dw 0
+
+; ---- block-device fd state ----
+dev_pos     times 32 dd 0     ; 32-bit stream position per device fd (0..31)
+dev_pos_tmp times 4 db 0      ; 32-bit working position
+dev_drive   db 0              ; resolved ATA device for the current op
+dev_base    dw 0              ; partition base LBA[15:0]
+dev_base_hi db 0              ; partition base LBA[23:16]
+dev_num_buf times 3 db 0      ; fd 21 read: decimal string scratch
 
 fd_hello_buf db 'Hello, mt8086!', 13, 10
 fd_hello_len equ $ - fd_hello_buf

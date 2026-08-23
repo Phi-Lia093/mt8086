@@ -71,6 +71,8 @@ syscall_isr:
     je .time
     cmp ah, SYS_UNAME
     je .uname
+    cmp ah, SYS_ATA_MASK
+    je .ata_mask
     cmp ah, SYS_IOCTL
     je .ioctl
     jmp .done
@@ -112,6 +114,10 @@ syscall_isr:
     mov cx, [bp-12]          ; dest offset (caller DS)
     mov bx, bp
     call proc_uname
+    jmp .done_ret
+.ata_mask:
+    mov al, [ata_drive_mask]
+    xor ah, ah               ; AX = present-drive bitmask (bit n = drive n)
     jmp .done_ret
 .fork:
     mov bx, bp
