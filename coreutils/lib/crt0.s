@@ -16,6 +16,7 @@
 ; ============================================================
 
 TCB_ARGS equ 0x20
+SYS_BRK  equ 26
 MAXARGS  equ 32
 
 .text
@@ -36,6 +37,11 @@ start:
     stosb
     pop cx
 .no_bss:
+    ; ---- establish the program break at the end of BSS (SYS_BRK).
+    ; malloc/sbrk grow from here up to (window - stack reserve).
+    mov bx,*__end
+    mov ah,*SYS_BRK
+    int 0x30
     ; ---- build argv, then main(argc, argv) ----
     call ___mkargv          ; ax = argc, argv_buf filled
     mov bx,ax

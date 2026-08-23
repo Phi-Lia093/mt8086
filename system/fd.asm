@@ -95,12 +95,19 @@ fd_ent_store:
     pop ax
     ret
 
-; fd_owner_check: is the fd_ent entry owned by the current caller?
+; fd_owner_check: is the fd_ent entry owned by the current caller's PID?
 ; (kernel context owns owner==0 entries). cf=1 not owned.
 fd_owner_check:
     mov ax, [cur_task]
     cmp ax, 0xFFFF
     je .kern
+    push es
+    push bx
+    mov bx, ax
+    call tcb_ptr
+    mov ax, [es:TCB_PID]
+    pop bx
+    pop es
     cmp ax, [fd_ent+FD_OWNER]
     jne .bad
     clc
@@ -320,12 +327,21 @@ fd_open:
     shr ax, 1               ; ax = slot index
     add ax, FD_BASE
     mov [fd_num], ax
-    ; owner = current pid (kernel context: 0); set it in BOTH the
+    ; owner = current task's PID (kernel context: 0); set it in BOTH the
     ; slot and the scratch (fd_ent_store copies the whole scratch over
     ; the slot, so the scratch must carry the owner too)
     mov ax, [cur_task]
     cmp ax, 0xFFFF
-    jne .have_owner
+    je .owner_kern
+    push es
+    push bx
+    mov bx, ax
+    call tcb_ptr
+    mov ax, [es:TCB_PID]
+    pop bx
+    pop es
+    jmp .have_owner
+.owner_kern:
     xor ax, ax
 .have_owner:
     mov [es:si+FD_OWNER], ax
@@ -617,6 +633,28 @@ fd_write:
     je .err                  ; read-only fd
     jmp fd_file_write
 .console:
+    ; fd 0: if TCB_OUT is set (dup2'd), route to that file fd instead
+    cmp word [cur_task], 0xFFFF
+    je .con_direct
+    push bx
+    mov bx, [cur_task]
+    call tcb_ptr            ; es = task segment
+    mov ax, [es:TCB_OUT]
+    pop bx
+    test ax, ax
+    jz .con_direct
+    mov [fd_num], ax
+    mov ax, [fd_num]
+    call fd_ent_load
+    jc .err
+    call fd_owner_check
+    jc .err
+    cmp byte [fd_ent+FD_TYPE], 1
+    jne .err
+    cmp byte [fd_ent+FD_MODE], 0
+    je .err
+    jmp fd_file_write
+.con_direct:
     ; fd 0: console write, the kernel handles the cursor
     mov si, [fd_buf_off]
     mov cx, [fd_len]
@@ -691,16 +729,17 @@ fd_file_write:
     jbe .sz_ok
     mov [fd_ent+FD_SIZE], ax
 .sz_ok:
-    ; copy caller buf -> fat_sector_buf+off (ds=caller, es=KERNEL)
-    mov si, [fd_buf_off]
+    ; copy caller buf -> fat_sector_buf+off (es=KERNEL dest, ds=caller src)
+    mov si, [fd_buf_off]     ; read all kernel vars while ds = KERNEL_SEG
     mov ax, [fd_caller_ds]
-    mov ds, ax
+    mov bx, ax               ; bx = caller ds
     mov ax, KERNEL_SEG
     mov es, ax
     mov di, [fd_ent+FD_POS]
     and di, 511
     add di, fat_sector_buf
     mov cx, [fd_n]
+    mov ds, bx
     rep movsb
     mov ax, KERNEL_SEG
     mov ds, ax
@@ -1242,6 +1281,38 @@ fd_dup:
     stc
     ret
 
+; fd_dup2: in ax = old file fd, cx = new fd (0 = console), bx = bp.
+; Redirects the task's console writes (fd 0) to the given open file fd,
+; stored in TCB_OUT so it survives exec. out ax = 0 (cf=0), or 0xFFFF+CF.
+fd_dup2:
+    cmp word [cur_task], 0xFFFF
+    je .err
+    test cx, cx
+    jnz .err                ; only console redirect is supported for now
+    mov [fd_bp], bx
+    mov [fd_num], ax
+    cmp ax, FD_BASE
+    jb .err
+    call fd_ent_load
+    jc .err
+    call fd_owner_check
+    jc .err
+    cmp byte [fd_ent+FD_TYPE], 1
+    jne .err
+    push bx
+    mov bx, [cur_task]
+    call tcb_ptr            ; es = task segment
+    mov ax, [fd_num]
+    mov [es:TCB_OUT], ax
+    pop bx
+    xor ax, ax
+    clc
+    ret
+.err:
+    mov ax, 0xFFFF
+    stc
+    ret
+
 ; fd_ioctl: in ax = fd, cx = data, bx = bp. out ax = 0 ok, 0xFFFF+CF err.
 ; Console (fd 0): data 0 = clear screen and home the cursor.
 fd_ioctl:
@@ -1262,9 +1333,12 @@ fd_ioctl:
     stc
     ret
 
-; fd_close_pid: free every fdtab entry owned by pid in ax.
-; (used by exec/exit to drop a process's open files)
+; fd_close_pid_keep: like fd_close_pid but keeps the fdtab entry for the
+; file fd in dx (used by exec so `cmd > file` survives the image load).
+fd_close_pid_keep:
+    mov [fd_keep], dx
 fd_close_pid:
+    ; free every fdtab entry owned by pid in ax. (used by exec/exit)
     push ax
     push bx
     push cx
@@ -1283,6 +1357,21 @@ fd_close_pid:
 .next:
     add si, 16
     loop .loop
+    ; re-open the keep entry if requested
+    mov dx, [fd_keep]
+    test dx, dx
+    jz .done
+    sub dx, FD_BASE
+    shl dx, 1
+    shl dx, 1
+    shl dx, 1
+    shl dx, 1               ; dx = keep index * 16
+    add si, dx              ; (si already = fdtab + N_OFILES*16)
+    sub si, N_OFILES * 16
+    mov ax, [fd_pid]
+    mov [es:si+FD_OWNER], ax
+.done:
+    mov word [fd_keep], 0
     pop es
     pop si
     pop cx
@@ -1638,6 +1727,7 @@ fd_ws_dirlba dw 0
 fd_ws_diroff dw 0
 fd_parent_cl dw 0
 fd_pid       dw 0
+fd_keep      dw 0            ; fd to keep open in fd_close_pid_keep
 fd_pid2      dw 0
 
 ; ---- block-device fd state ----

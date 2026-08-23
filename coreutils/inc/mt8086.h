@@ -35,6 +35,8 @@
 #define SYS_BRK     26      /* AX = current pages */
 #define SYS_ATA_MASK 27     /* AX = bitmask of present ATA drives */
 #define SYS_IOCTL   28      /* BX = fd, CX = data */
+#define SYS_UNLINK  29      /* SI = path */
+#define SYS_DUP2    30      /* AX = fd, CX = 0: redirect console writes to fd */
 
 /* ---- task constants ---- */
 #define TCB_ARGS 0x20       /* process command-line args (NUL string) */
@@ -74,6 +76,8 @@ int time();
 int uname();        /* CX = dest */
 int ata_mask();     /* -> bitmask of present ATA drives (bit n = drive n) */
 int ioctl();        /* BX = fd, CX = data */
+int unlink();       /* SI = path */
+int dup2();         /* AX = fd, CX = 0 */
 
 /* ---- libc: pull in the standard headers (string/stdlib/stdio/ctype) ---- */
 #include <string.h>

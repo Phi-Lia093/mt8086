@@ -112,7 +112,12 @@ TCB_PAGES  equ 0x12        ; dw pages in this task's run
 TCB_WAIT   equ 0x14        ; dw pid being waited for (0 = any child)
 TCB_RDSEG  equ 0x16        ; dw pending console-read buffer segment
 TCB_RDBCK  equ 0x18        ; dw pending console-read buffer offset
+TCB_BRK    equ 0x1A        ; dw program break (heap end offset in task seg)
+TCB_OUT    equ 0x1C        ; dw console-write redirect file fd (0 = console)
 TCB_ARGS   equ 0x20        ; process command-line args (NUL string, survives exec)
+
+; heap: brk may grow up to (window bytes - stack reserve)
+BRK_STACK_RESERVE equ 0x800
 
 ; ---- open-file table (kernel-global; fds 0-255 = devices, 256+ = files) ----
 ; fds 0..255 are system "device files" (0 = console). No table entries.
@@ -171,3 +176,6 @@ SYS_READDIR    equ 25            ; BX=index, CX=buf offset (caller DS) -> AX=0 o
 SYS_BRK        equ 26            ; no args -> AX = current pages (brk foundation)
 SYS_ATA_MASK   equ 27            ; no args -> AX = bitmask of present ATA drives
 SYS_IOCTL      equ 28            ; BX=fd, CX=data. console: 0 = clear screen
+SYS_UNLINK     equ 29            ; SI=path offset (caller DS) -> AX=0 ok, 0xFFFF+CF
+                                 ; removes a file or (recursively) a directory
+SYS_DUP2       equ 30            ; AX=fd, CX=0 -> redirect console writes to fd

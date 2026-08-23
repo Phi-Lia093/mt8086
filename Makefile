@@ -46,7 +46,8 @@ UTIL_BINS = $(patsubst $(UTIL)/%.asm,$(UTIL)/%.bin,$(UTIL_ASM)) \
 CRT_OBJ   = $(UTIL_LIB)/crt0.o
 LIBC_OBJS = $(UTIL_LIB)/syscalls.o $(UTIL_LIB)/rt.o \
             $(UTIL_LIB)/ctype.o $(UTIL_LIB)/string.o \
-            $(UTIL_LIB)/stdlib.o $(UTIL_LIB)/stdio.o
+            $(UTIL_LIB)/stdlib.o $(UTIL_LIB)/stdio.o \
+            $(UTIL_LIB)/alloc.o
 
 DISK_IMG  = disk.img
 BUILD_SH  = build_disk.sh

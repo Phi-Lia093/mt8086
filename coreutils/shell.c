@@ -105,6 +105,42 @@ char *cmd, *buf;
     *buf = 0;
 }
 
+/* ---- output redirection:  cmd args > file   /   >> file ----
+ * parse_redir scans the line for '>'; if found it NUL-terminates the
+ * command part at the '>' and stores the filename in redir_buf.
+ * Returns 0 = none, 1 = truncate, 2 = append. */
+static char redir_buf[NAME_MAX];
+
+static int parse_redir(line)
+char *line;
+{
+    char *p;
+    char *q;
+    int mode;
+
+    p = line;
+    while (*p && *p != '>')
+        p++;
+    if (*p != '>')
+        return 0;
+    *p = 0;
+    mode = 1;
+    if (p[1] == '>') {
+        mode = 2;
+        p++;
+    }
+    p++;
+    while (*p == ' ')
+        p++;
+    q = redir_buf;
+    while (*p && *p != ' ' && q < redir_buf + NAME_MAX - 1)
+        *q++ = *p++;
+    *q = 0;
+    if (redir_buf[0] == 0)
+        return 0;
+    return mode;
+}
+
 /* ---- cwd tracking (mirrors the kernel's chdir semantics) ---- */
 static void cwd_init()
 {
@@ -211,6 +247,7 @@ int argc;
 char **argv;
 {
     int status;
+    int redir;
     char *cmd;
 
     ioctl(FD_CONSOLE, 0);       /* clear the screen */
@@ -222,6 +259,9 @@ char **argv;
             return 0;           /* ESC: exit */
         puts("\r\n");
 
+        /* strip any "> file" / ">> file" BEFORE tokenizing so the
+         * redirect tokens never leak into the child's argv */
+        redir = parse_redir(line_buf);
         cmd = first_token(line_buf, (char *) TCB_ARGS);
         if (cmd == NULL)
             continue;
@@ -241,6 +281,20 @@ char **argv;
         /* external command: <CMD>.COM via fork + exec + waitpid */
         build_name(cmd, name_buf);
         if (fork() == 0) {
+            if (redir) {
+                int f;
+                f = open(redir_buf, redir); /* 1 trunc / 2 append, creates */
+                if (f < 0) {
+                    puts("sh: cannot create ");
+                    puts(redir_buf);
+                    puts("\r\n");
+                    exit(1);
+                }
+                if (dup2(f, 0) != 0) {
+                    puts("sh: redirect failed\r\n");
+                    exit(1);
+                }
+            }
             exec(name_buf);
             puts("exec: not found\r\n");
             exit(1);

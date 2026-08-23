@@ -75,6 +75,10 @@ syscall_isr:
     je .ata_mask
     cmp ah, SYS_IOCTL
     je .ioctl
+    cmp ah, SYS_UNLINK
+    je .unlink
+    cmp ah, SYS_DUP2
+    je .dup2
     jmp .done
 
 .sleep:
@@ -192,15 +196,10 @@ syscall_isr:
     call dir_readdir
     jmp .done_ret
 .brk:
-    ; SYS_BRK: report the current task's pages
-    mov ax, [cur_task]
-    cmp ax, 0xFFFF
-    je .brk_kern
-    push bx
-    mov bx, ax
-    call tcb_ptr
-    mov ax, [es:TCB_PAGES]
-    pop bx
+    ; SYS_BRK: BX = new break offset (0xFFFF = query current).
+    ; out AX = current break (cf=0), or 0xFFFF + CF if out of range.
+    mov bx, [bp-14]
+    call proc_brk
     jmp .done_ret
 .brk_kern:
     mov ax, 0xFFFF
@@ -215,6 +214,17 @@ syscall_isr:
     mov cx, [bp-12]          ; data
     mov bx, bp
     call fd_ioctl
+    jmp .done_ret
+.unlink:
+    mov si, [bp-8]           ; path offset (caller DS)
+    mov bx, bp
+    call dir_unlink
+    jmp .done_ret
+.dup2:
+    mov ax, [bp-14]          ; fd (passed in BX)
+    mov cx, [bp-12]          ; 0 = redirect console writes to fd
+    mov bx, bp
+    call fd_dup2
     jmp .done_ret
 
 .done_ret:

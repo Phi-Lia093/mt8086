@@ -13,4 +13,11 @@ int abs();
 char *itoa();
 char *utoa();
 
+/* ---- heap (alloc.c) ---- */
+int brk();
+int curbrk();
+int sbrk();
+char *malloc();
+void free();
+
 #endif /* STDLIB_H */

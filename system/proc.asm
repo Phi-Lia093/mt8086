@@ -330,6 +330,36 @@ proc_fork:
     stc
     ret
 
+; proc_brk: in bx = new program break (0xFFFF = query current), bx = bp.
+; The break is an offset within the task's segment; it may grow up to
+; (window bytes - BRK_STACK_RESERVE) so the stack at the top is safe.
+; out ax = current break (cf=0), or ax=0xFFFF + CF if rejected (unchanged).
+proc_brk:
+    cmp word [cur_task], 0xFFFF
+    je .fail
+    push bx
+    mov bx, [cur_task]
+    call tcb_ptr            ; es = task segment
+    mov ax, [es:TCB_PAGES]
+    mov cl, 12
+    shl ax, cl              ; window bytes
+    sub ax, BRK_STACK_RESERVE
+    mov cx, ax              ; cx = max allowed break
+    pop bx
+    cmp bx, 0xFFFF
+    je .query
+    cmp bx, cx
+    ja .fail
+    mov [es:TCB_BRK], bx
+.query:
+    mov ax, [es:TCB_BRK]
+    clc
+    ret
+.fail:
+    mov ax, 0xFFFF
+    stc
+    ret
+
 ; proc_exec: in si = path offset (caller DS), bx = bp.
 ; On success never returns (switches to the new image).
 proc_exec:
@@ -381,11 +411,17 @@ proc_exec:
     mov di, TASK_ENTRY
     call fat_read_file
     jc .fail
-    ; close all fds owned by this pid (keep cwd)
+    ; close all fds owned by this pid, KEEPING the console-redirect
+    ; target (TCB_OUT) so `cmd > file` survives exec
     mov bx, [cur_task]
     call tcb_ptr
     mov ax, [es:TCB_PID]
-    call fd_close_pid
+    mov dx, [es:TCB_OUT]
+    call fd_close_pid_keep
+    ; a fresh image starts with a fresh program break (crt0 sets it)
+    mov bx, [cur_task]
+    call tcb_ptr
+    mov word [es:TCB_BRK], 0
     mov ax, [proc_pages]
     mov cl, 12
     shl ax, cl

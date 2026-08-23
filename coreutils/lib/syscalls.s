@@ -34,6 +34,8 @@ SYS_READDIR  equ 25
 SYS_BRK      equ 26
 SYS_ATA_MASK equ 27
 SYS_IOCTL    equ 28
+SYS_UNLINK   equ 29
+SYS_DUP2     equ 30
 
 .text
 
@@ -271,12 +273,53 @@ _readdir:
     pop bp
     ret
 
-; int brk()                 current task's pages
+; int brk(new)   -> 0 ok, -1 error. new = new program break offset.
 export _brk
 _brk:
     push bp
     mov bp,sp
+    mov bx,4[bp]
     mov ah,*SYS_BRK
+    int 0x30
+    jc .err
+    xor ax,ax
+    pop bp
+    ret
+.err:
+    mov ax,*0xFFFF
+    pop bp
+    ret
+
+; int curbrk()   -> current program break offset.
+export _curbrk
+_curbrk:
+    mov bx,*0xFFFF
+    mov ah,*SYS_BRK
+    int 0x30
+    ret
+
+; int unlink(path)  SI = path offset. 0 ok, -1 error.
+export _unlink
+_unlink:
+    push bp
+    mov bp,sp
+    push si
+    mov si,4[bp]
+    mov ah,*SYS_UNLINK
+    int 0x30
+    pop si
+    pop bp
+    ret
+
+; int dup2(fd, 0)  redirect console writes to the open file fd.
+; Returns 0 ok, -1 error. (fd in BX, target in CX.)
+export _dup2
+_dup2:
+    push bp
+    mov bp,sp
+    mov bx,4[bp]
+    mov cx,6[bp]
+    mov ah,*SYS_DUP2
     int 0x30
     pop bp
     ret

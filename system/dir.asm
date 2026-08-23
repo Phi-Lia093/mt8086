@@ -347,6 +347,53 @@ dir_chdir:
     stc
     ret
 
+; dir_unlink: SYS_UNLINK. in: si = path offset (caller DS), bx = bp.
+; Removes a file or (recursively) a directory. out: ax = 0 (cf=0),
+; or 0xFFFF+CF.
+dir_unlink:
+    mov [dir_bp], bx
+    mov [dir_path_off], si
+    call dir_cwd_get
+    mov [dir_cwd], ax
+    ; resolve the path (fat_resolve reads ds:si = caller path)
+    mov ax, [dir_cwd]
+    mov si, [dir_path_off]
+    mov dx, [ss:bx-2]
+    mov ds, dx
+    call fat_resolve
+    jc .err
+    ; save the entry location (dir_delete_tree clobbers its own scratch)
+    mov ax, [fat_last_lba]
+    mov [dir_old_lba], ax
+    mov ax, [fat_last_off]
+    mov [dir_old_off], ax
+    ; free the cluster chain: dir -> recursive tree, file -> truncate
+    test byte [fat_lookup_attr], 0x10
+    jz .file
+    mov ax, [fat_cur_entry_cl]
+    call dir_delete_tree
+    jmp .mark
+.file:
+    mov ax, [fat_cur_entry_cl]
+    call fat_truncate
+.mark:
+    ; mark the directory entry deleted
+    mov ax, [dir_old_lba]
+    call fat_read_lba
+    jc .err
+    mov si, [dir_old_off]
+    mov byte [fat_sector_buf+si], 0xE5
+    mov ax, [dir_old_lba]
+    call fat_write_lba
+    jc .err
+    xor ax, ax
+    clc
+    ret
+.err:
+    mov ax, 0xFFFF
+    stc
+    ret
+
 ; dir_mkdir: SYS_MKDIR. in: si = path offset (caller DS), bx = bp.
 ; out: ax = 0 (cf=0), or 0xFFFF+CF.
 dir_mkdir:
@@ -513,13 +560,29 @@ dir_rename:
     mov [dir_old_lba], ax
     mov ax, [fat_last_off]
     mov [dir_old_off], ax
-    ; pack the new name from the caller
+    ; pack the new name: copy it from the caller into kernel scratch
+    ; first (fat_pack_name writes fat_name_buf via DS, so DS must be KERNEL)
     mov si, [dir_new_off]    ; read BEFORE switching ds (kernel var)
     mov ax, [ss:bx-2]
     mov ds, ax
-    call fat_pack_name
+    mov ax, KERNEL_SEG
+    mov es, ax
+    mov di, dir_path_buf
+    mov cx, 12
+.ncp:
+    mov al, [si]
+    mov [es:di], al
+    inc si
+    inc di
+    test al, al
+    jz .ncpd
+    loop .ncp
+    mov byte [es:di-1], 0
+.ncpd:
     mov ax, KERNEL_SEG
     mov ds, ax
+    mov si, dir_path_buf
+    call fat_pack_name
     ; read the old entry's dir sector and overwrite the name
     mov ax, [dir_old_lba]
     call fat_read_lba
@@ -527,12 +590,12 @@ dir_rename:
     mov si, fat_name_buf
     mov di, [dir_old_off]
     mov cx, 11
-.ncp:
+.ncp11:
     mov al, [si]
     mov [fat_sector_buf+di], al
     inc si
     inc di
-    loop .ncp
+    loop .ncp11
     mov ax, [dir_old_lba]
     call fat_write_lba
     jc .err
